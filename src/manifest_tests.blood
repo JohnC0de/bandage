@@ -1,0 +1,28 @@
+namespace bandage.manifest_tests
+
+fn read(src: str) -> Option<bandage.manifest.Package> {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    bandage.manifest.read_package(lexed, names)
+}
+
+test "a package keeps its deps with their lines" {
+    let .Some(p) = read("/// Doc.\nPackage {\n    name: \"a\"\n    entry: \"a.main\"\n    caps: [.Fs]\n    ffi: Ffi {}\n    deps: [\n        Dep { name: \"b\", caps: [] },\n        Dep { name: \"c\", source: .Path { path: \"../c\" } }\n    ]\n    test_deps: [Dep { name: \"d\" }]\n    unloaded: [\"x/*.blood\"]\n}\n") else { assert false; return }
+    assert p.name == "a" && p.entry == "a.main" && p.src == "" && p.unloaded.len() == 1 && p.unloaded[0] == "x/*.blood"
+    assert p.deps.len() == 2 && p.deps[0].name == "b" && p.deps[0].line == 8
+    assert p.deps[1].name == "c" && p.test_deps[0].name == "d"
+}
+
+test "members, and what is not a manifest" {
+    let names = bandage.lex.Names.new()
+    let src = "Workspace { members: [\"a\", \"pkg/**\"] }"
+    let lexed = bandage.lex.lex(src, mut names)
+    let .Some(m) = bandage.manifest.read_members(lexed, names) else { assert false; return }
+    assert m.len() == 2 && m[1] == "pkg/**"
+    assert read("fn main() {}") is .None && read("Package {") is .None
+}
+
+test "one value ends where the next field begins" {
+    let .Some(p) = read("Package {\n    trust: .User\n    entry: r\"app.main\"\n    batches: [Batch { name: \"t\", marks: [.Test, .Leaf], include: [\"x\"], exclude: [\"y\"] }]\n}\n") else { assert false; return }
+    assert p.entry == "app.main" && p.batches.len() == 1 && p.batches[0].for_tests && p.batches[0].exclude[0] == "y"
+}

@@ -1,0 +1,63 @@
+/// What the random tests share.
+namespace bandage.world
+
+/// Like `verify.property`, but a failure is told in full: the test runner cuts long messages short.
+pub fn hold(proof: verify.Proof<()>) needs { std.test.Asserts } {
+    if proof is .Violated { detail, .. } { let _ = dbg(detail.clone()) }
+    proof.assert_ok()
+}
+
+/// The files a random project may have. A directory in two packages' reach, tests, and names on both sides of others.
+pub const PATHS: [str; 10] = ["a.blood", "b.blood", "lib/c.blood", "lib/c_tests.blood", "lib/in/d.blood", "lib/package.blood", "main.blood", "package.blood", "workspace.blood", "z.blood"]
+
+/// The files of a random project, sorted. Now and then it is none.
+pub fn draw_files(mut t: std.Tape) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for path in PATHS { if t.pick(4) != 0 || path == "package.blood" { out.push((path.clone(), draw_text(mut t, path))) } }
+    out
+}
+
+pub fn draw_text(mut t: std.Tape, path: str) -> str {
+    if path.ends_with("package.blood") {
+        let name = if path == "package.blood" { "app" } else { "lib" }
+        return ["Package { name: \"$name\", entry: \"app.main\" }", "Package { name: \"$name\" }", "Package { name: \"$name\", unloaded: [\"z.blood\"], deps: [Dep { name: \"lib\" }] }",
+            "Package { name: \"$name\", src: \"in\" }", "Package { batches: [Batch { name: \"t\", marks: [.Test], include: [\"*.blood\", \"lib/*.blood\"] }] }", "Package {"][t.pick(6)].clone()
+    }
+    if path == "workspace.blood" { return ["Workspace { members: [\".\", \"lib\"] }", "Workspace { members: [\"lib\"] }", "fn no() {}"][t.pick(3)].clone() }
+    let out = "namespace app${["", ".x", ".y"][t.pick(3)]}\n"
+    for _ in 0..1 + t.pick(5) { out.push(draw_item(mut t)) }
+    if t.pick(10) == 0 { out[0..out.floor_char_boundary(t.pick(out.len()))].clone() } else { out }
+}
+
+priv const NAMES: [str; 6] = ["one", "two", "three", "Four", "x.one", "app.y.two"]
+
+/// Seldom written, so that a file often names one that no other does.
+priv const FIELDS: [str; 4] = ["size", "left", "right", "depth"]
+
+priv fn draw_item(mut t: std.Tape) -> str {
+    let field = FIELDS[t.pick(4)]
+    let name = NAMES[t.pick(4)]
+    let used = NAMES[t.pick(6)]
+    match t.pick(10) {
+        0 => "pub fn main() { $used() }\n"
+        1 => "fn $name() { $used(\"$$$used\") }\n"
+        2 => "pub fn $name(x: $used) -> u32 { if x > 1 { if x > 2 { x.$field } } }\n"
+        3 => "pub struct $name { a: $used, $field: u32 }\n"
+        4 => "enum $name { A, B($used) }\n"
+        5 => "test \"$name\" { assert $used() }\n"
+        6 => "// bandage-ignore-next-line ${["unused-function", "", "nope", "unused-type -- why"][t.pick(4)]}\n"
+        7 => "const $name: u32 = $used\n"
+        8 => "fn main() { f(\"$field\") }\n"
+        _ => "fn $name() {\n    let a = [1, 2, 3, 4]\n    a.push(5 + $used)\n    f(a, a, a)\n}\n"
+    }
+}
+
+pub fn draw_config(mut t: std.Tape) -> str {
+    ["", "[duplication]\nmin_tokens = 10\nmin_lines = 2\n", "ignore = [\"lib/**\"]\n[complexity]\nmax = 1\n", "layers = [\"app.x\", \"app.y\"]\n", "[duplication]\nmin_tokens = 12\nmin_lines = 1\ninclude_tests = true\n"][t.pick(5)].clone()
+}
+
+/// All there is to say about a project, in one text.
+pub fn told(move report: bandage.check.Report) -> str {
+    let r = bandage.report.Run { command: "check", prefix: "", report, known: bandage.baseline.Tally { hidden: 0, gone: 0 }, base: .None, over: .None }
+    "${bandage.report.json.render(r)}${std.text.join(r.report.notes, "\n")}"
+}

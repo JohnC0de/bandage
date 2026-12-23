@@ -1,0 +1,96 @@
+/// Why a definition is live, or what is left of its uses.
+namespace bandage.trace
+
+pub struct NotFound { pub message: str }
+
+/// Explains every definition called `name`, given in full or as its last words.
+pub fn run(source: bandage.source.Source, config: bandage.config.Config, name: str) -> str needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad, NotFound } {
+    let p = bandage.project.build(source, config, [.Dead])?
+    let g = bandage.graph.build(p)
+    let r = bandage.reach.run(p, g, config)
+    let exact: Vec<u32> = []
+    let partial: Vec<u32> = []
+    for i in 0..g.nodes.len().to_u32() {
+        if g.nodes[i.to_u64()].at == bandage.graph.NONE { continue }
+        let full = g.name_of(p.names, i)
+        if full == name { exact.push(i) } else if full.ends_with(".$name") { partial.push(i) }
+    }
+    let found = if exact.len() > 0 { exact } else { partial }
+    if found.len() == 0 { fail NotFound { message: "nothing here is called `$name`" } }
+    let out = std.text.Builder.new()
+    for k in 0..found.len() {
+        if k == LIMIT { out.push_str("\nand ${found.len() - LIMIT} more; give more of the name\n"); break }
+        if k > 0 { out.push_str("\n") }
+        explain(p, g, r, found[k], mut out)
+    }
+    out.finish()
+}
+
+priv const LIMIT: u64 = 10
+
+priv fn explain(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32, mut out: std.text.Builder) {
+    let n = g.nodes[i.to_u64()]
+    let state = r.state[i.to_u64()]
+    out.push_str("${n.kind.noun()} ${g.name_of(p.names, i)}  ${place(p, n)}\n")
+    let verdict = match state {
+        .Dead => "dead: no root reaches it"
+        .Live => "live: production code reaches it"
+        .Export => "exported: part of the public API of `${bandage.report.plain(p.packages[n.pkg.to_u64()].name)}`, and no program here reaches it"
+        .Test => if p.files[n.file.to_u64()].in_tests { "test code" } else { "test-only: only tests reach it" }
+    }
+    out.push_str("  $verdict\n")
+    if !(state is .Dead) { path(p, g, r, i, mut out) }
+    let users = users_of(g, i)
+    if users.len() == 0 { out.push_str("  used by nothing directly\n"); return }
+    out.push_str("  used by ${users.len()}\n")
+    for k in 0..std.num.min(users.len(), LIMIT) {
+        let (user, line) = users[k]
+        let u = g.nodes[user.to_u64()]
+        let dead = if r.state[user.to_u64()] is .Dead { "  (dead)" } else { "" }
+        out.push_str("    ${title(p, g, user)}  ${bandage.report.plain(p.files[u.file.to_u64()].path)}:$line$dead\n")
+    }
+    if users.len() > LIMIT { out.push_str("    and ${users.len() - LIMIT} more\n") }
+}
+
+/// The chain of uses the walk took, from a root down to `i`.
+priv fn path(p: bandage.project.Project, g: bandage.graph.Graph, r: bandage.reach.Reach, i: u32, mut out: std.text.Builder) {
+    let chain: Vec<u32> = [i]
+    let at = r.why[i.to_u64()]
+    while at != bandage.reach.ROOT && chain.len() < 64 {
+        chain.push(at)
+        at = r.why[at.to_u64()]
+    }
+    if chain.len() == 1 { out.push_str("  it is a root itself\n"); return }
+    chain.reverse()
+    for k in 0..chain.len() {
+        let n = g.nodes[chain[k].to_u64()]
+        out.push_str("  ${if k == 0 { "root" } else { "  ->" }} ${title(p, g, chain[k])}  ${place(p, n)}\n")
+    }
+}
+
+priv fn users_of(g: bandage.graph.Graph, i: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for k in 0..g.nodes.len().to_u32() {
+        if k == i { continue }
+        let n = g.nodes[k.to_u64()]
+        for use in g.uses_of(n) {
+            if use.node == i { out.push((k, use.line)); break }
+        }
+    }
+    out
+}
+
+priv fn title(p: bandage.project.Project, g: bandage.graph.Graph, i: u32) -> str {
+    let n = g.nodes[i.to_u64()]
+    if n.at != bandage.graph.NONE { return g.name_of(p.names, i) }
+    if n.kind is .Test {
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        return bandage.report.plain("test ${p.names.text_of(parsed.path(parsed.items[n.item.to_u64()])[0]).to_owned()}")
+    }
+    if n.owner == bandage.graph.NONE { n.kind.noun() } else { "${n.kind.noun()} for ${g.name_of(p.names, n.owner)}" }
+}
+
+priv fn place(p: bandage.project.Project, n: bandage.graph.Node) -> str {
+    let (line, _) = bandage.dead.span(p, n)
+    bandage.report.plain("${p.files[n.file.to_u64()].path}:$line")
+}

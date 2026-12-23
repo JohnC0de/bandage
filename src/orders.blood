@@ -1,0 +1,47 @@
+/// Comments that tell bandage something: `// bandage-ignore..`.
+namespace bandage.orders
+
+/// The comment's text, and the lines of the code after it; `from > to` when none follows directly.
+pub struct Order { pub line: u32, pub body: str, pub from: u32, pub to: u32 }
+
+/// What every such comment starts with.
+pub const WORD: str = "bandage-ignore"
+
+pub fn read(lexed: bandage.lex.Lexed, text: str) -> Vec<Order> {
+    let out: Vec<Order> = []
+    for c in lexed.comments {
+        if c.doc { continue }
+        let body = std.text.trim(text[c.lo.to_u64() + 2..c.hi.to_u64()])
+        if !body.starts_with(WORD) { continue }
+        let (from, to) = next_code(lexed, c.line)
+        out.push(Order { line: c.line, body, from, to })
+    }
+    out
+}
+
+/// From the first code after `line` through the line where its attributes end. Only comments may come
+/// between: a blank line breaks the link.
+priv fn next_code(lexed: bandage.lex.Lexed, line: u32) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi = lexed.tokens.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if lexed.tokens[mid].line() <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == lexed.tokens.len() { return (1, 0) }
+    let first = lexed.tokens[lo].line()
+    let between: u32 = 0
+    for c in lexed.comments { if c.line > line && c.line < first { between += 1 } }
+    if between != first - line - 1 { return (1, 0) }
+    let i = lo
+    while i < lexed.tokens.len() && is_sym(lexed, i, bandage.lex.AT) {
+        i += 2
+        while is_sym(lexed, i, bandage.lex.DOT) { i += 2 }
+        if is_sym(lexed, i, bandage.lex.LPAREN) && i < lexed.partner.len() { i = lexed.partner[i].to_u64() + 1 }
+    }
+    (first, if i < lexed.tokens.len() { lexed.tokens[i].line() } else { first })
+}
+
+priv fn is_sym(lexed: bandage.lex.Lexed, i: u64, sym: u32) -> bool {
+    i < lexed.tokens.len() && lexed.tokens[i].sym == sym
+}

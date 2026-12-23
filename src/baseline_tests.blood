@@ -1,0 +1,30 @@
+namespace bandage.baseline
+
+fn at(rule: bandage.rules.Rule, path: str, name: str, weight: u32) -> bandage.finding.Finding {
+    bandage.finding.Finding { rule, severity: .Warn, path: path.clone(), line: 1, end_line: 1, name: name.clone(), message: "m", weight, was: 0, related: [] }
+}
+
+test "what a baseline records is hidden until it grows, and what is gone is counted" {
+    let old: Vec<bandage.finding.Finding> = [at(.HighComplexity, "a.blood", "app.f", 30), at(.UnusedConst, "a.blood", "app.C", 1), at(.CodeDuplication, "a.blood", "dup:0011", 2)]
+    let k = parse(render(old))?
+    let now: Vec<bandage.finding.Finding> = [at(.HighComplexity, "a.blood", "app.f", 30), at(.CodeDuplication, "a.blood", "dup:0011", 3), at(.UnusedConst, "b.blood", "app.D", 1)]
+    let t = apply(k, bandage.check.EVERYTHING.to_vec(), mut now)
+    assert t.hidden == 1 && t.gone == 1
+    assert now.len() == 2 && now[0].was == 2 && now[1].was == 0
+}
+
+test "a rule that did not run cannot say a known finding is gone" {
+    let k = of([at(.UnusedConst, "a.blood", "app.C", 1)])
+    let now: Vec<bandage.finding.Finding> = []
+    assert apply(k, [.Complexity], mut now).gone == 0
+    assert apply(k, [.Dead], mut now).gone == 1
+}
+
+test "only a bandage baseline is accepted" {
+    for text in ["", "[]", "{}", "{\"version\": 2, \"findings\": {}}", "{\"version\": 1}", "{\"version\": 1, \"findings\": {\"a\": -1}}", "{\"version\": 1, \"findings\": {\"a\": \"x\"}}"] {
+        let is_refused = try { let _ = parse(text)?; false } catch { Bad { .. } => true }
+        assert is_refused
+    }
+    let empty = parse(render([]))?
+    assert !empty.has("a")
+}

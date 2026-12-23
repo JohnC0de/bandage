@@ -1,0 +1,326 @@
+/// What a change made worse: the project now against the project as its base commit had it. Git is
+/// only read, and nothing is checked out.
+namespace bandage.audit
+
+pub struct Bad { pub message: str }
+
+/// Where git runs, and with what environment.
+pub struct Repo { priv root: str, priv env: Vec<str> }
+
+/// A git hook sets variables that point at its own repository and index. They would beat `-C`.
+pub fn Repo.at(root: str) -> Repo needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name == "GIT_DIR" || name == "GIT_WORK_TREE" || name == "GIT_INDEX_FILE" || name == "GIT_OBJECT_DIRECTORY" || name == "GIT_COMMON_DIR" || name == "GIT_PREFIX" { continue }
+        env.push("$name=$value")
+    }
+    Repo { root: root.clone(), env }
+}
+
+pub struct Base { pub commit: str, pub label: str }
+
+/// How `.blood` files differ from the base. Paths are relative to the project root.
+pub struct Change {
+    pub added: Vec<str>
+    /// Changed or deleted files, with the text they had.
+    pub before: Vec<(str, str)>
+}
+
+/// The merge base of `HEAD` and what this work will be merged into. On the main branch that is
+/// `HEAD` itself, so the change is what is not committed yet.
+pub fn find_base(repo: Repo, wanted: str) -> Base needs { std.sys.Process } fails { Bad } {
+    if git(repo, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) is .None {
+        fail Bad { message: "audit needs a git repository with at least one commit" }
+    }
+    if wanted != "" {
+        // A name that git would take as an option is no commit.
+        if wanted.starts_with("-") || git(repo, ["rev-parse", "--verify", "--quiet", "$wanted^{commit}"]) is .None {
+            fail Bad { message: "audit: git knows no commit `$wanted`; it may need to be fetched" }
+        }
+        return merge_base(repo, wanted)?
+    }
+    for name in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        if git(repo, ["rev-parse", "--verify", "--quiet", "$name^{commit}"]) is .Some(_) { return merge_base(repo, name)? }
+    }
+    fail Bad { message: "audit: no main branch to compare with; pass --base REF" }
+}
+
+priv fn merge_base(repo: Repo, name: str) -> Base needs { std.sys.Process } fails { Bad } {
+    let .Some(out) = git(repo, ["merge-base", "HEAD", name.clone()]) else {
+        fail Bad { message: "audit: HEAD and `$name` share no commit; a shallow clone needs more history" }
+    }
+    let commit = std.text.trim(out)
+    Base { label: "${commit[0..std.num.min(commit.len(), 10)]} ($name)", commit }
+}
+
+pub fn read_change(repo: Repo, base: Base) -> Change needs { std.sys.Process } fails { Bad } {
+    let .Some(diff) = git(repo, ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", base.commit.clone(), "--", "*.blood"]) else {
+        fail Bad { message: "audit: `git diff` failed" }
+    }
+    let .Some(others) = git(repo, ["ls-files", "--others", "--exclude-standard", "-z", "--", "*.blood"]) else {
+        fail Bad { message: "audit: `git ls-files` failed" }
+    }
+    let (added, restored) = parse_changes(diff, others)
+    Change { added, before: texts(repo, base, restored)? }
+}
+
+/// Paths to leave out of the older version, and paths to restore in it.
+pub fn parse_changes(diff: str, others: str) -> (Vec<str>, Vec<str>) {
+    let added: Vec<str> = []
+    let restored: Vec<str> = []
+    let parts = diff.split("\0")
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if parts[i] == "A" { added.push(parts[i + 1].clone()) } else { restored.push(parts[i + 1].clone()) }
+        i += 2
+    }
+    for path in others.split("\0") { if path != "" { added.push(path.clone()) } }
+    (added, restored)
+}
+
+/// How many files one git process is asked for. All of a large project at once would be more than the standard
+/// library takes from a process.
+priv const GROUP: u64 = 256
+
+/// The texts `paths` had. One process gives a whole group of them, since a large change would start thousands.
+priv fn texts(repo: Repo, base: Base, paths: Vec<str>) -> Vec<(str, str)> needs { std.sys.Process } fails { Bad } {
+    let out: Vec<(str, str)> = Vec.with_capacity(paths.len())
+    let from: u64 = 0
+    while from < paths.len() {
+        let group = paths.view_of()[from..std.num.min(from + GROUP, paths.len())]
+        // What a group cannot give for any reason is asked for one by one, which also tells which file is at fault.
+        let found = texts_together(repo, base, group) ?? texts_apart(repo, base, group)?
+        for i in 0..group.len() { out.push((group[i].clone(), found[i].clone())) }
+        from += GROUP
+    }
+    out
+}
+
+priv const WIDTH: u64 = 8
+
+priv fn texts_apart(repo: Repo, base: Base, paths: [str]) -> Vec<str> needs { std.sys.Process } fails { Bad } {
+    let cmds = [command(repo, ["show", "${base.commit}:./$path"]) for path in paths]
+    let outs = try { std.sys.run_capture_batch(cmds, WIDTH)? } catch {
+        std.sys.IoError { .. } => fail Bad { message: "audit: could not run git" }
+    }
+    for i in 0..paths.len() {
+        if !(outs[i].status is .Code { code: 0 }) { fail Bad { message: "audit: could not read `${paths[i]}` at ${base.label}" } }
+    }
+    [std.text.from_utf8_lossy(o.stdout.view_of()) for o in outs]
+}
+
+/// Git reads one name per line, so a path with a line break in it cannot be asked for this way.
+priv fn texts_together(repo: Repo, base: Base, paths: [str]) -> Option<Vec<str>> needs { std.sys.Process } {
+    let request = ""
+    for path in paths {
+        if path.contains("\n") || path.contains("\r") { return .None }
+        request.push("${base.commit}:./$path\n")
+    }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: false }
+    try {
+        let child = std.sys.spawn_io(command(repo, ["cat-file", "--batch"]), options)?
+        let answer = std.bytes.Bytes.new()
+        let is_read = try { ask(mut child, request, mut answer)?; true } catch { std.sys.IoError { .. } => false }
+        let ended = child.close()?.status is .Code { code: 0 }
+        if is_read && ended { parse_objects(answer.view_of(), paths.len()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn ask(mut child: std.sys.IoChild, request: str, mut answer: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str(request).view_of())?
+    child.close_stdin()
+    while child.read_stdout_some(mut answer)? > 0 {}
+}
+
+/// The texts in what `git cat-file --batch` wrote: for each a line `<id> blob <size>`, the text and a line break.
+/// Nothing if one is missing, is no file or is cut short.
+pub fn parse_objects(answer: [u8], count: u64) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.with_capacity(count)
+    let at: u64 = 0
+    for _ in 0..count {
+        let end = std.bytes.find_byte(answer, at, answer.len(), '\n')
+        let head = std.text.from_utf8_lossy(answer[at..end]).split(" ")
+        if head.len() != 3 || head[1] != "blob" { return .None }
+        let size = try { std.text.parse_u64(head[2])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        let from = end + 1
+        if from + size >= answer.len() { return .None }
+        out.push(std.text.from_utf8_lossy(answer[from..from + size]))
+        at = from + size + 1
+    }
+    .Some(out)
+}
+
+/// The files of the project before the change. It keeps today's config, so editing the config is not a change.
+pub fn before(now: bandage.source.Source, change: Change) -> bandage.source.Source {
+    let gone: Set<str> = Set.new()
+    for path in change.added { gone.insert(path.clone()) }
+    for (path, _) in change.before { gone.insert(path.clone()) }
+    let paths = [path.clone() for path in now.paths if !gone.contains(path)]
+    for (path, _) in change.before { if !bandage.source.is_skipped(path) { paths.push(path.clone()) } }
+    paths.sort()
+    bandage.source.Source { paths, config: now.config.clone() }
+}
+
+/// The texts its changed files had, for reading them with `source.Swapped`.
+pub fn texts_before(change: Change) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (path, text) in change.before { out.insert(path.clone(), text.clone()) }
+    out
+}
+
+/// The older version's findings as a baseline for the newer ones, following what only moved:
+/// - A definition that left one file and turned up in another under the same name.
+/// - Anything in a file that was moved. That a like finding is gone elsewhere is no sign of a move.
+/// - A clone whose bounds shifted. Its id is a hash of its text, so editing beside or inside an old
+///   clone renames what is left of it. It is new only if there are now more copies of that text.
+pub fn known(older: Vec<bandage.finding.Finding>, newer: Vec<bandage.finding.Finding>, now: bandage.source.Source, change: Change) -> bandage.baseline.Known needs { bandage.source.Files } {
+    let k = bandage.baseline.of(older)
+    let current = bandage.baseline.of(newer)
+    let left: Map<str, str> = Map.new()
+    for f in older { if is_of_definition(f.rule) && !current.has(f.id()) { left.insert(without_path(f), f.id()) } }
+    let moves = Moves { gone: gone(now, change), added: added(change), from: Map.new() }
+    for f in newer {
+        let id = f.id()
+        if k.has(id) { continue }
+        if is_of_definition(f.rule) && left.lookup(without_path(f)) is .Some(was) { k.rename(was, id); continue }
+        if moves.source_of(f.path) is .Some(path) {
+            let was = id_at(f, path)
+            if k.has(was) { k.rename(was, id); continue }
+        }
+        if f.rule is .CodeDuplication && (is_old_text(f, change) || is_edited_together(f, older, current)) { k.accept(f) }
+    }
+    k
+}
+
+/// Whether the changed files held at least as many copies of the clone before the change. Copies in
+/// other files are the same on both sides.
+priv fn is_old_text(f: bandage.finding.Finding, change: Change) -> bool needs { bandage.source.Files } {
+    let touched: Set<str> = Set.new()
+    for path in change.added { touched.insert(path.clone()) }
+    for (path, _) in change.before { touched.insert(path.clone()) }
+    let copies: u64 = 0
+    for c in f.related { if touched.contains(c.path) { copies += 1 } }
+    let names = bandage.lex.Names.new()
+    let now = bandage.lex.lex(bandage.source.Files.read(f.path).text, mut names)
+    let clone = [t.sym for t in now.tokens if t.line() >= f.line && t.line() <= f.end_line]
+    if clone.len() == 0 { return false }
+    let before: u64 = 0
+    for (_, text) in change.before {
+        let syms = [t.sym for t in bandage.lex.lex(text, mut names).tokens]
+        before += occurrences(syms.view_of(), clone.view_of())
+    }
+    before >= copies
+}
+
+/// How often `part` appears in `all` without overlap.
+priv fn occurrences(all: [u32], part: [u32]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + part.len() <= all.len() {
+        if all[i..i + part.len()] == part { n += 1; i += part.len() } else { i += 1 }
+    }
+    n
+}
+
+/// Lines a clone may gain in every copy and still be the old clone, edited with care.
+priv const GROWTH: u32 = 5
+
+/// Whether an old clone in the same files is gone and this one is about its size: someone changed all
+/// of its copies alike, which is what a clone asks for.
+priv fn is_edited_together(f: bandage.finding.Finding, older: Vec<bandage.finding.Finding>, current: bandage.baseline.Known) -> bool {
+    for o in older {
+        if !(o.rule is .CodeDuplication) || o.related.len() != f.related.len() || current.has(o.id()) { continue }
+        let same = for i in 0..o.related.len() { if o.related[i].path != f.related[i].path { break false } } else { true }
+        if same && f.end_line - f.line < o.end_line - o.line + GROWTH { return true }
+    }
+    false
+}
+
+/// Whether the rule's findings have the full name of a definition, which says what they are about in any file.
+priv fn is_of_definition(rule: bandage.rules.Rule) -> bool { bandage.report.has_name(rule) || rule is .InternalUse | .BoundaryViolation }
+
+priv fn without_path(f: bandage.finding.Finding) -> str { "${f.rule.code()}:${f.name}" }
+
+/// The id the finding would have in another file.
+priv fn id_at(f: bandage.finding.Finding, path: str) -> str {
+    let there = f.clone()
+    if f.name == f.path { there.name = path.clone() }
+    there.path = path.clone()
+    there.id()
+}
+
+/// Which files were moved, found out when it is asked.
+priv struct Moves {
+    /// The files that are no more, with the text they had.
+    gone: Vec<(str, str)>
+    added: Set<str>
+    /// By path, where the file was before. Empty when it is new.
+    from: Map<str, str>
+}
+
+priv fn gone(now: bandage.source.Source, change: Change) -> Vec<(str, str)> {
+    let here: Set<str> = Set.new()
+    for path in now.paths { here.insert(path.clone()) }
+    [(path.clone(), text.clone()) for (path, text) in change.before if !here.contains(path)]
+}
+
+priv fn added(change: Change) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in change.added { out.insert(path.clone()) }
+    out
+}
+
+/// Where the file was: a file that is gone and had the same text, or the same name and much of the text.
+priv fn Moves.source_of(mut m: Moves, path: str) -> Option<str> needs { bandage.source.Files } {
+    if m.gone.len() == 0 || !m.added.contains(path) { return .None }
+    let from = match m.from.lookup(path) {
+        .Some(known) => known
+        .None => {
+            let text = bandage.source.Files.read(path).text
+            let best = ""
+            for (old, was) in m.gone {
+                if was == text { best = old.clone(); break }
+                if best == "" && file_name(old) == file_name(path) && is_much_alike(was, text) { best = old.clone() }
+            }
+            m.from.insert(path.clone(), best.clone())
+            best
+        }
+    }
+    if from == "" { .None } else { .Some(from) }
+}
+
+priv fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+
+/// Whether at least half of the lines are in both, blank ones and lone brackets aside.
+priv fn is_much_alike(a: str, b: str) -> bool {
+    let left: Map<str, u64> = Map.new()
+    let (count, same): (u64, u64) = (0, 0)
+    for line in a.split("\n") {
+        let words = std.text.trim(line)
+        if words.len() > 2 { left.insert(words.clone(), (left.lookup(words) ?? 0) + 1); count += 1 }
+    }
+    let others: u64 = 0
+    for line in b.split("\n") {
+        let words = std.text.trim(line)
+        if words.len() <= 2 { continue }
+        others += 1
+        if left.lookup(words) is .Some(n) && n > 0 { left.insert(words.clone(), n - 1); same += 1 }
+    }
+    same > 0 && same * 2 >= std.num.max(count, others)
+}
+
+priv fn command(repo: Repo, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    cmd.env = .Some(repo.env.clone())
+    for a in ["-C", repo.root.clone(), "-c", "core.fsmonitor=false"] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// Output of a git command that worked.
+priv fn git(repo: Repo, args: [str]) -> Option<str> needs { std.sys.Process } {
+    try {
+        let out = std.sys.Process.run_status(command(repo, args))?
+        if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}

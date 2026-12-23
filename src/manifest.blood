@@ -1,0 +1,165 @@
+/// `package.blood` and `workspace.blood` to values. Only the fields bandage uses are kept; the
+/// compiler judges whether a manifest is right.
+namespace bandage.manifest
+
+/// Whether a dep is a workspace member is for the project to say: `.Path` names one too.
+pub struct Dep {
+    pub name: str
+    pub line: u32
+}
+
+pub struct Package {
+    pub name: str
+    pub src: str
+    pub entry: str
+    pub deps: Vec<Dep>
+    pub test_deps: Vec<Dep>
+    pub unloaded: Vec<str>
+    pub batches: Vec<Batch>
+}
+
+/// The first batch whose pathspecs match a file claims it.
+pub struct Batch { pub for_tests: bool, pub include: Vec<str>, pub exclude: Vec<str> }
+
+priv enum Value { Text { text: str }, List { items: Vec<Value> }, Record { fields: Vec<Field> }, Word { name: u32 }, Other }
+
+priv struct Field { name: u32, line: u32, value: Value }
+
+pub fn read_package(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Option<Package> {
+    let .Some(fields) = read_root(lexed, names, "Package") else { return .None }
+    let p = Package { name: "", src: "", entry: "", deps: [], test_deps: [], unloaded: [], batches: [] }
+    for f in fields {
+        let key = names.text_of(f.name)
+        if key == "name" { p.name = text_of(f.value) }
+        else if key == "src" { p.src = text_of(f.value) }
+        else if key == "entry" { p.entry = text_of(f.value) }
+        else if key == "unloaded" { p.unloaded = texts_of(f.value) }
+        else if key == "batches" { p.batches = batches_of(f.value, names) }
+        else if key == "deps" { p.deps = deps_of(f.value, names) }
+        else if key == "test_deps" { p.test_deps = deps_of(f.value, names) }
+    }
+    .Some(p)
+}
+
+/// The members of a workspace, as written.
+pub fn read_members(lexed: bandage.lex.Lexed, names: bandage.lex.Names) -> Option<Vec<str>> {
+    let .Some(fields) = read_root(lexed, names, "Workspace") else { return .None }
+    for f in fields {
+        if names.text_of(f.name) == "members" { return .Some(texts_of(f.value)) }
+    }
+    .Some([])
+}
+
+priv fn read_root(lexed: bandage.lex.Lexed, names: bandage.lex.Names, tag: str) -> Option<Vec<Field>> {
+    if lexed.fault is .Some(_) || lexed.tokens.len() < 2 || names.text_of(lexed.tokens[0].sym) != tag { return .None }
+    let (value, _) = read_value(lexed, names, 0, 0)
+    match move value {
+        .Record { fields } => .Some(fields)
+        _ => .None
+    }
+}
+
+priv fn text_of(v: Value) -> str { if v is .Text { text } { text.clone() } else { "" } }
+
+priv fn texts_of(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for item in items { out.push(text_of(item)) }
+    }
+    out
+}
+
+priv fn deps_of(v: Value, names: bandage.lex.Names) -> Vec<Dep> {
+    let out: Vec<Dep> = []
+    let .List { items } = v else { return out }
+    for item in items {
+        let .Record { fields } = item else { continue }
+        let dep = Dep { name: "", line: 0 }
+        for f in fields {
+            let key = names.text_of(f.name)
+            if key == "name" { dep.name = text_of(f.value); dep.line = f.line }
+        }
+        if dep.name != "" { out.push(move dep) }
+    }
+    out
+}
+
+priv fn batches_of(v: Value, names: bandage.lex.Names) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    let .List { items } = v else { return out }
+    for item in items {
+        let .Record { fields } = item else { continue }
+        let b = Batch { for_tests: false, include: [], exclude: [] }
+        for f in fields {
+            let key = names.text_of(f.name)
+            if key == "include" { b.include = texts_of(f.value) }
+            else if key == "exclude" { b.exclude = texts_of(f.value) }
+            else if key == "marks" && f.value is .List { items: marks } {
+                for m in marks {
+                    if m is .Word { name } && names.text_of(name) == "Test" { b.for_tests = true }
+                }
+            }
+        }
+        out.push(move b)
+    }
+    out
+}
+
+/// One value from token `at`, and the token after it.
+priv fn read_value(lexed: bandage.lex.Lexed, names: bandage.lex.Names, at: u64, depth: u32) -> (Value, u64) {
+    let tokens: [bandage.lex.Token] = lexed.tokens.view_of()
+    let i = at
+    if i >= tokens.len() || depth > 32 { return (Value.Other, i + 1) }
+    if tokens[i].kind() is .Str { return (Value.Text { text: unquote(names.text_of(tokens[i].sym)) }, i + 1) }
+    if tokens[i].kind() is .Punct && tokens[i].sym == bandage.lex.LBRACKET {
+        let close = lexed.partner[i].to_u64()
+        let items: Vec<Value> = []
+        i += 1
+        while i < close {
+            if tokens[i].kind() is .Punct && tokens[i].sym == bandage.lex.COMMA { i += 1; continue }
+            let (item, next) = read_value(lexed, names, i, depth + 1)
+            items.push(move item)
+            i = next
+        }
+        return (Value.List { items }, close + 1)
+    }
+    // `.Path { .. }`, `Dep { .. }`, `Option.Some(..)`, `true`, a number: the braces matter.
+    if is_punct(tokens, i, bandage.lex.DOT) { i += 1 }
+    let word = if i < tokens.len() && tokens[i].kind() is .Word { Value.Word { name: tokens[i].sym } } else { Value.Other }
+    i += 1
+    while is_punct(tokens, i, bandage.lex.DOT) && i + 1 < tokens.len() && tokens[i + 1].kind() is .Word {
+        word = Value.Word { name: tokens[i + 1].sym }
+        i += 2
+    }
+    if is_punct(tokens, i, bandage.lex.LPAREN) {
+        return (Value.Other, lexed.partner[i].to_u64() + 1)
+    }
+    if !is_punct(tokens, i, bandage.lex.LBRACE) { return (word, i) }
+    let close = lexed.partner[i].to_u64()
+    let fields: Vec<Field> = []
+    i += 1
+    while i + 1 < close {
+        if tokens[i].kind() is .Word && tokens[i + 1].kind() is .Punct && tokens[i + 1].sym == bandage.lex.COLON {
+            let (value, next) = read_value(lexed, names, i + 2, depth + 1)
+            fields.push(Field { name: tokens[i].sym, line: tokens[i].line(), value })
+            i = next
+        } else { i += 1 }
+    }
+    (Value.Record { fields }, close + 1)
+}
+
+priv fn is_punct(tokens: [bandage.lex.Token], i: u64, want: u32) -> bool {
+    i < tokens.len() && tokens[i].kind() is .Punct && tokens[i].sym == want
+}
+
+/// The text between the quotes. Names and paths need no escapes, so none are decoded.
+priv fn unquote(text: view str) -> str {
+    let bytes: [u8] = text
+    let lo: u64 = 0
+    let hi = bytes.len()
+    while lo < hi && bytes[lo] != '"' { lo += 1 }
+    while hi > lo && bytes[hi - 1] != '"' { hi -= 1 }
+    if hi < lo + 2 { return "" }
+    let inner: view str = text[lo + 1..hi - 1]
+    inner.to_owned()
+}

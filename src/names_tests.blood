@@ -1,0 +1,39 @@
+namespace bandage.names
+
+test "names that several tasks met get one id each, and those nothing uses get none" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let parts: Vec<Part> = []
+        let met: Vec<Vec<u32>> = []
+        for text in ["fn a(b, c, gone)", "b + long_name * a"] {
+            let names = bandage.lex.Names.new()
+            let syms = [t.sym for t in bandage.lex.lex(text, mut names).tokens]
+            let used = [names.text_of(id.to_u32()) != "gone" for id in 0..names.len()]
+            met.push(move syms)
+            parts.push(Part.of(names, used, 3))
+        }
+        let (names, ids) = merge(parts, 3)
+        assert std.text.join([names.text_of(ids[1][s.to_u64()]).to_owned() for s in met[1]], " ") == "b + long_name * a"
+        assert ids[0][met[0][1].to_u64()] == ids[1][met[1][4].to_u64()] && ids[0][bandage.lex.FN.to_u64()] == bandage.lex.FN
+        assert names.find("c") is .Some(_) && names.find("gone") is .None && names.find("fn") == .Some(bandage.lex.FN)
+    }
+}
+
+fn part_of(text: str) -> (Part, Vec<u32>) {
+    let names = bandage.lex.Names.new()
+    let syms = [t.sym for t in bandage.lex.lex(text, mut names).tokens]
+    (Part.of(names, Vec.filled(names.len(), true), 3), syms)
+}
+
+test "names met later join those that are there, whose ids stay" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let (first, _) = part_of("a b c")
+        let (names, _) = merge([first], 3)
+        let was = [names.find(s) for s in ["a", "b", "c"]]
+        let (second, two) = part_of("c d fn e")
+        let (third, three) = part_of("f e a")
+        let ids = add(mut names, [second, third])
+        assert std.text.join([names.text_of(ids[0][s.to_u64()]).to_owned() for s in two], " ") == "c d fn e"
+        assert std.text.join([names.text_of(ids[1][s.to_u64()]).to_owned() for s in three], " ") == "f e a"
+        assert [names.find(s) for s in ["a", "b", "c"]] == was && names.find("d") == .Some(ids[0][two[1].to_u64()])
+    }
+}

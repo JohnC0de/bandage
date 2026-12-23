@@ -1,0 +1,48 @@
+namespace bandage.complexity_tests
+
+fn score(body: str) -> u32 {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex("fn f() {\n$body\n}\n", mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    bandage.complexity.measure(lexed, parsed.funcs[0])
+}
+
+test "flat code is free, branches cost their depth" {
+    assert score("a(); b()?") == 0
+    assert score("if a { b() }") == 1
+    assert score("if a { if b { c() } }") == 3
+    assert score("for x in xs { while y { if z { c() } } }") == 6
+}
+
+test "else, else if and let else cost one" {
+    assert score("if a { b() }\nelse if c { d() }\nelse { e() }") == 3
+    assert score("let x = if a { 1 } else { 2 }") == 1
+    assert score("if a { b() } else {\n c()\n}") == 2
+    assert score("let .Some(x) = y else { return }") == 1
+}
+
+test "a match costs one step, its guards one each" {
+    assert score("match x { .A => 1\n .B => 2\n .C => 3 }") == 1
+    assert score("match x { .A if n > 1 => 1\n _ => { if y { 2 } } }") == 4
+}
+
+test "runs of one operator count once" {
+    assert score("let r = a && b && c") == 1
+    assert score("let r = a && b || c") == 2
+    assert score("let r = a && b\nlet s = c && d") == 2
+}
+
+test "closures nest, patterns and comprehensions do not" {
+    assert score("xs.each({ x => if x { y() } })") == 2
+    assert score("if x is .A { n } && y { if z { q() } }") == 4
+    assert score("let ys = [f(x) for x in xs if x > 1]") == 0
+    assert score("let ys = [f(x)\nfor x in xs\nif x > 1 && y]") == 1
+    assert score("try { a()? } catch { E { .. } => 1 }") == 1
+    assert score("x.match(1); r#if(2)") == 0
+}
+
+test "a choice in a list is one like any other" {
+    assert score("let ys = [if a { 1 } else { 2 }, if b { 3 } else { 4 }]") == 2
+    assert score("let ys = [1\nif a { 1 } else { 2 }\n]") == 1
+    assert score("let ys = [if x > 1 { x } else { 2 } for x in xs if x > 0]") == 1
+}

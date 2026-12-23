@@ -1,0 +1,164 @@
+/// What each package's manifest says it depends on, against what its code uses.
+namespace bandage.deps
+
+/// The first place `from` uses `to`. Production uses win over test uses.
+priv struct Seen { from: u32, to: u32, path: str, line: u32, name: str, in_tests: bool, sure: bool }
+
+pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
+    let seen = uses(p, g)
+    for i in 0..p.packages.len() {
+        if p.files[p.packages[i].file.to_u64()].ignored { continue }
+        listed(p, g, seen, config, i.to_u32(), mut sink)
+        unlisted(p, seen, config, i.to_u32(), mut sink)
+    }
+}
+
+priv fn uses(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let at: Map<u64, u64> = Map.new()
+    for n in g.nodes {
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        let in_tests = file.in_tests || n.kind is .Test
+        for use in g.uses_of(n) {
+            let to = g.nodes[use.node.to_u64()].pkg
+            if to == n.pkg { continue }
+            // Production before tests, sure before unsure: keep the strongest evidence.
+            let key = (bandage.graph.key(n.pkg, to) << 1) | (if in_tests { 1 } else { 0 })
+            if at.lookup(key) is .Some(k) && (out[k].sure || !use.sure) { continue }
+            let s = Seen { from: n.pkg, to, path: file.path.clone(), line: use.line, name: g.name_of(p.names, use.node), in_tests, sure: use.sure }
+            if at.lookup(key) is .Some(k) { out[k] = move s } else {
+                at.insert(key, out.len())
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn listed(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<Seen>, config: bandage.config.Config, i: u32, mut sink: bandage.finding.Sink) {
+    if p.incomplete { return }
+    let pkg = p.packages[i.to_u64()]
+    let path = p.files[pkg.file.to_u64()].path
+    for d in pkg.manifest.deps {
+        if config.ignore_dependencies.contains(d.name) { continue }
+        let (code, tests) = used(p, g, seen, i, d.name)
+        if code { continue }
+        if tests { sink.add(.TestOnlyDependency, path, d.line, d.line, d.name, "only tests of `${pkg.name}` use it") }
+        else { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "nothing in `${pkg.name}` uses it") }
+    }
+    for d in pkg.manifest.test_deps {
+        if config.ignore_dependencies.contains(d.name) { continue }
+        let (code, tests) = used(p, g, seen, i, d.name)
+        if !code && !tests { sink.add(.UnusedDependency, path, d.line, d.line, d.name, "no test in `${pkg.name}` uses it") }
+    }
+}
+
+/// Whether the package's code, and its tests, use a dependency.
+priv fn used(p: bandage.project.Project, g: bandage.graph.Graph, seen: Vec<Seen>, i: u32, name: str) -> (bool, bool) {
+    if is_broken(p, i) { return (true, true) }
+    let .Some(to) = p.package(name) else { return used_outside(p, i, name) }
+    if is_broken(p, to) { return (true, true) }
+    let code = false
+    let tests = false
+    for s in seen {
+        if s.from == i && p.packages[s.to.to_u64()].name == name { if s.in_tests { tests = true } else { code = true } }
+    }
+    if code { return (code, tests) }
+    let (calls, test_calls) = calls_added(p, g, i, to)
+    (calls, tests || test_calls)
+}
+
+/// Whether a file of the package did not parse, so that what it uses and declares is not known.
+priv fn is_broken(p: bandage.project.Project, i: u32) -> bool {
+    for f in p.files { if f.pkg == i && f.fault is .Some(_) { return true } }
+    false
+}
+
+/// Whether the package's code, and its tests, may call a method that `to` adds to a type of someone else. Such a call
+/// names neither the package nor anything in it.
+priv fn calls_added(p: bandage.project.Project, g: bandage.graph.Graph, i: u32, to: u32) -> (bool, bool) {
+    let added = methods_added(p, g, to)
+    let tests = false
+    if added.len() == 0 { return (false, false) }
+    for n in g.nodes {
+        if n.pkg != i { continue }
+        let calls = for m in g.mentions_of(n) { if added.contains(m) { break true } } else { false }
+        if !calls { continue }
+        if n.kind is .Test || p.files[n.file.to_u64()].in_tests { tests = true } else { return (true, tests) }
+    }
+    (false, tests)
+}
+
+/// The last names of the methods that the package gives to types it does not define.
+priv fn methods_added(p: bandage.project.Project, g: bandage.graph.Graph, to: u32) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    // What an impl leaves out it has from the trait.
+    let defaults: Vec<u32> = []
+    let has_impl = false
+    for n in g.nodes {
+        if n.pkg != to || p.files[n.file.to_u64()].in_tests { continue }
+        let adds = n.foreign || (n.owner != bandage.graph.NONE && g.nodes[n.owner.to_u64()].pkg != to)
+        let parsed: view bandage.syntax.Parsed = p.files[n.file.to_u64()].parsed
+        let members = parsed.members_of(parsed.items[n.item.to_u64()])
+        if n.kind is .Trait { for m in members { defaults.push(m.name) } }
+        if !adds { continue }
+        if n.kind is .Impl { has_impl = true; for m in members { out.insert(m.name) } }
+        else if !(n.vis is .Priv) { out.insert(g.trie.sym[n.at.to_u64()]) }
+    }
+    if has_impl { for name in defaults { out.insert(name) } }
+    out
+}
+
+/// The same for a package from outside the workspace, whose namespace is taken to be its name.
+priv fn used_outside(p: bandage.project.Project, i: u32, name: str) -> (bool, bool) {
+    let tests = false
+    let path: Vec<u32> = []
+    for part in name.replace("-", "_").split(".") {
+        let .Some(sym) = p.names.find(part) else { return (false, false) }
+        path.push(sym)
+    }
+    for f in p.files {
+        if f.pkg != i || f.role is .Manifest { continue }
+        for item in 0..f.parsed.items.len() {
+            if !names_path(f.parsed, item, p.ids[f.batch.to_u64()], path) { continue }
+            if f.in_tests || f.parsed.items[item].kind is .Test { tests = true } else { return (true, tests) }
+        }
+    }
+    (false, tests)
+}
+
+/// Whether the item writes a dotted name that starts with `path`.
+priv fn names_path(parsed: bandage.syntax.Parsed, item: u64, ids: Vec<u32>, path: Vec<u32>) -> bool {
+    let found = false
+    parsed.each_chain(item, ids, { chain, words =>
+        if !chain.leading() && words.len() >= path.len() && words[0..path.len()] == path.view_of() { found = true }
+    })
+    found
+}
+
+priv fn unlisted(p: bandage.project.Project, seen: Vec<Seen>, config: bandage.config.Config, i: u32, mut sink: bandage.finding.Sink) {
+    let pkg = p.packages[i.to_u64()]
+    let done: Vec<str> = []
+    // Production first, so one finding tells the worse story.
+    for in_tests in [false, true] {
+        for s in seen {
+            if s.from != i || s.in_tests != in_tests || !s.sure { continue }
+            let name = p.packages[s.to.to_u64()].name
+            if name == pkg.name || name == "std" || done.contains(name) || config.ignore_dependencies.contains(name) { continue }
+            if lists(pkg.manifest.deps, name) { continue }
+            let test_dep = lists(pkg.manifest.test_deps, name)
+            if test_dep && in_tests { continue }
+            done.push(name.clone())
+            let message = if test_dep { "`${pkg.name}` uses `${s.name}` outside tests, but lists `$name` only in `test_deps`" }
+                else { "`${pkg.name}` uses `${s.name}` and does not list `$name` in `${if in_tests { "test_deps" } else { "deps" }}`" }
+            // Placed in the manifest, where the fix goes, so its id does not hang on which use came first.
+            sink.add_with(.UnlistedDependency, p.files[pkg.file.to_u64()].path, 1, 1, name, message, 1
+                [bandage.finding.Place { path: s.path.clone(), line: s.line, end_line: s.line, note: "uses `${s.name}`" }])
+        }
+    }
+}
+
+pub fn lists(deps: Vec<bandage.manifest.Dep>, name: str) -> bool {
+    for d in deps { if d.name == name { return true } }
+    false
+}

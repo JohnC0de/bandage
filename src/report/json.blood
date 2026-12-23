@@ -1,0 +1,79 @@
+/// One JSON document. Paths are relative to the project root, so ids and paths agree.
+namespace bandage.report.json
+
+pub fn render(r: bandage.report.Run) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("tool", "bandage")
+    w.field_u64("schema_version", 1)
+    w.field_str("command", r.command)
+    w.field_str("root", if r.prefix == "" { "." } else { r.prefix[0..r.prefix.len() - 1] })
+    if r.base is .Some(base) { w.field_str("base", base) }
+    w.key("summary")
+    w.begin_object()
+    w.field_u64("files", r.report.files.to_u64())
+    w.field_u64("lines", r.report.lines)
+    w.field_u64("errors", r.count(.Error).to_u64())
+    w.field_u64("warnings", r.count(.Warn).to_u64())
+    w.field_u64("suppressed", r.report.suppressed.to_u64())
+    w.field_u64("known", r.known.hidden.to_u64())
+    w.field_u64("gone", r.known.gone.to_u64())
+    if r.report.complex is .Some(n) { w.field_u64("complex_functions", n.to_u64()) }
+    w.end_object()
+    if r.report.duplication is .Some(d) {
+        w.key("duplication")
+        w.begin_object()
+        w.key("percent")
+        w.f64(d.percent())
+        w.field_u64("lines", d.lines)
+        w.field_u64("duplicated_lines", d.duplicated)
+        w.key("over_limit")
+        w.bool(r.over is .Some(_))
+        w.end_object()
+    }
+    w.key("findings")
+    w.begin_array()
+    for f in r.report.findings { finding(mut w, f) }
+    w.end_array()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn finding(mut w: std.json.Writer, f: bandage.finding.Finding) {
+    w.begin_object()
+    w.field_str("id", f.id())
+    w.field_str("rule", f.rule.code())
+    w.field_str("severity", f.severity.word())
+    w.field_str("path", f.path)
+    w.field_u64("line", f.line.to_u64())
+    w.field_u64("end_line", f.end_line.to_u64())
+    w.field_str("name", f.name)
+    w.field_str("message", f.text())
+    w.field_str("action", f.rule.info().fix)
+    w.field_u64("weight", f.weight.to_u64())
+    if f.was > 0 { w.field_u64("was", f.was.to_u64()) }
+    w.key("related")
+    w.begin_array()
+    for x in f.related {
+        w.begin_object()
+        w.field_str("path", x.path)
+        w.field_u64("line", x.line.to_u64())
+        w.field_u64("end_line", x.end_line.to_u64())
+        w.field_str("note", x.note)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// What `--format json` prints when there is no report to give.
+pub fn failure(message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("tool", "bandage")
+    w.field_str("error", message)
+    w.end_object()
+    w.newline()
+    w.finish()
+}

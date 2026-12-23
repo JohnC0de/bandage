@@ -1,0 +1,103 @@
+/// One report, five ways to write it.
+namespace bandage.report
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Value, Copy, Eq)
+pub enum Format { Human, Json, Compact, Sarif, Github }
+
+/// Everything a run found out, ready to print.
+pub struct Run {
+    pub command: str
+    /// Goes before each path so it opens from the directory the user is in: empty, or ending in `/`.
+    pub prefix: str
+    pub report: bandage.check.Report
+    /// Hidden by `--baseline`, or by an audit because the older version had them.
+    pub known: bandage.baseline.Tally
+    /// The commit an audit compared with.
+    pub base: Option<str>
+    /// The duplication limit, when it was crossed.
+    pub over: Option<f64>
+}
+
+pub fn Run.count(r: Run, severity: bandage.rules.Severity) -> u32 {
+    let n: u32 = 0
+    for f in r.report.findings { if f.severity == severity { n += 1 } }
+    n
+}
+
+pub fn render(r: Run, format: Format, top: u32, color: bool) -> str {
+    match format {
+        .Human => bandage.report.human.render(r, top, color)
+        .Json => bandage.report.json.render(r)
+        .Compact => compact(r)
+        .Sarif => bandage.report.sarif.render(r)
+        .Github => github(r)
+    }
+}
+
+/// The text with what a terminal would obey written out: control characters, and those that turn the direction of
+/// writing. A file name may hold any of them.
+pub fn plain(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.text.Builder.new()
+    // What is before it is in `out`.
+    let done: u64 = 0
+    for i in 0..bytes.len() {
+        let len = obeyed(bytes, i)
+        if len == 0 { continue }
+        out.push_str(text[done..i])
+        for b in bytes[i..i + len] { out.push_str(if b == '\n' { "\\n" } else { "\\x${std.text.fmt_hex_u64(b.to_u64(), 2)}" }) }
+        done = i + len
+    }
+    if done == 0 { return text.clone() }
+    out.push_str(text[done..text.len()])
+    out.finish()
+}
+
+/// How long the character at `i` is, if it is one of those, and else 0.
+priv fn obeyed(bytes: [u8], i: u64) -> u64 {
+    let b = bytes[i]
+    if b < ' ' || b == 0x7F { return 1 }
+    if b == 0xC2 && bytes[i + 1] < 0xA0 { return 2 }
+    let turns = b == 0xE2 && ((bytes[i + 1] == 0x80 && bytes[i + 2] >= 0xAA && bytes[i + 2] <= 0xAE) || (bytes[i + 1] == 0x81 && bytes[i + 2] >= 0xA6 && bytes[i + 2] <= 0xA9))
+    if turns { 3 } else { 0 }
+}
+
+/// One line for each finding, for grep and editors.
+priv fn compact(r: Run) -> str {
+    let out = std.text.Builder.new()
+    for f in r.report.findings {
+        out.push_str(plain("${r.prefix}${f.path}:${f.line}: ${f.severity.word()} ${f.rule.code()}: ${subject(f)}${f.text()}"))
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+/// Workflow commands, which GitHub shows as annotations on the lines of a pull request.
+priv fn github(r: Run) -> str {
+    let out = std.text.Builder.new()
+    for f in r.report.findings {
+        let level = if f.severity is .Error { "error" } else { "warning" }
+        let place = "file=${property(r.prefix)}${property(f.path)},line=${f.line},endLine=${f.end_line}"
+        out.push_str(plain("::$level $place,title=${property("bandage: ${f.rule.code()}")}::${data("${subject(f)}${f.text()}")}"))
+        out.push_str("\n")
+    }
+    out.finish()
+}
+
+priv fn data(s: str) -> str { s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A") }
+
+priv fn property(s: str) -> str { data(s).replace(":", "%3A").replace(",", "%2C") }
+
+/// The name ahead of a message that does not give it.
+pub fn subject(f: bandage.finding.Finding) -> str { if has_name(f.rule) { "`${f.name}`: " } else { "" } }
+
+/// Whether a rule's findings are about one definition, field or variant.
+pub fn has_name(rule: bandage.rules.Rule) -> bool {
+    match rule {
+        .UnusedFunction | .UnusedType | .UnusedConst | .UnusedService | .UnusedExport | .TestOnlyDefinition | .UnusedVariant | .UnusedField
+        | .HighComplexity => true
+        _ => false
+    }
+}

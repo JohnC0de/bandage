@@ -1,0 +1,117 @@
+/// `// bandage-ignore-next-line RULES -- reason` and `// bandage-ignore-file RULES -- reason`.
+namespace bandage.suppress
+
+@derive(Copy)
+priv struct Named { rule: bandage.rules.Rule, hit: bool }
+
+priv struct Mark {
+    file: u32
+    line: u32
+    /// The lines it covers; empty when `from > to`.
+    from: u32
+    to: u32
+    /// Names no rule, so it covers every rule.
+    all: bool
+    hit: bool
+    rules: Vec<Named>
+    unknown: Vec<str>
+    has_reason: bool
+}
+
+/// Drops what comments in the source suppress and reports the comments that suppress nothing.
+/// Answers how many findings were dropped.
+pub fn apply(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> u32 {
+    let marks: Vec<Mark> = []
+    for f in 0..p.files.len() { read(p, f.to_u32(), mut marks) }
+    if marks.len() == 0 { return 0 }
+    let files: Map<str, u32> = Map.new()
+    for m in marks { files.insert(p.files[m.file.to_u64()].path.clone(), m.file) }
+    let dropped: u32 = 0
+    let kept: Vec<bandage.finding.Finding> = []
+    let all = std.mem.replace(mut sink.out, [])
+    for one in move all {
+        let f = move one
+        if is_dropped(files, mut marks, mut f) { dropped += 1 } else { kept.push(move f) }
+    }
+    sink.out = move kept
+    for m in marks { judge(p, m, mut sink) }
+    dropped
+}
+
+/// A clone loses the copies that are suppressed, and is dropped when fewer than two are left.
+priv fn is_dropped(files: Map<str, u32>, mut marks: Vec<Mark>, mut f: bandage.finding.Finding) -> bool {
+    if !(f.rule is .CodeDuplication) { return covers(files, mut marks, f.rule, f.path, f.line) }
+    let left: Vec<bandage.finding.Place> = []
+    for c in f.related { if !covers(files, mut marks, f.rule, c.path, c.line) { left.push(c.clone()) } }
+    if left.len() < 2 { return true }
+    f.path = left[0].path.clone()
+    f.line = left[0].line
+    f.end_line = left[0].end_line
+    f.weight = left.len().to_u32()
+    f.related = move left
+    false
+}
+
+/// Every mark that covers the place counts as used, not only the first.
+priv fn covers(files: Map<str, u32>, mut marks: Vec<Mark>, rule: bandage.rules.Rule, path: str, line: u32) -> bool {
+    let .Some(file) = files.lookup(path) else { return false }
+    let found = false
+    for i in 0..marks.len() {
+        if marks[i].file != file || line < marks[i].from || line > marks[i].to { continue }
+        if marks[i].all { marks[i].hit = true; found = true }
+        for k in 0..marks[i].rules.len() {
+            if marks[i].rules[k].rule == rule { marks[i].rules[k].hit = true; found = true }
+        }
+    }
+    found
+}
+
+priv fn read(p: bandage.project.Project, file: u32, mut marks: Vec<Mark>) {
+    let f: view bandage.project.File = p.files[file.to_u64()]
+    if f.ignored { return }
+    for o in f.orders {
+        let words = o.body.replace(",", " ").split_whitespace()
+        let head = words[0]
+        let m = Mark { file, line: o.line, from: 1, to: 0, all: false, hit: false, rules: [], unknown: [], has_reason: false }
+        if head == "bandage-ignore-file" { m.to = std.u32.MAX }
+        else if head == "bandage-ignore-next-line" {
+            m.from = o.from
+            m.to = o.to
+        } else { m.unknown.push(head.clone()) }
+        for i in 1..words.len() {
+            if words[i].starts_with("--") { m.has_reason = i + 1 < words.len() || words[i].len() > 2; break }
+            match bandage.rules.find(words[i]) {
+                .Some(rule) => m.rules.push(Named { rule, hit: false })
+                .None => m.unknown.push(words[i].clone())
+            }
+        }
+        m.all = m.rules.len() == 0 && m.unknown.len() == 0
+        marks.push(move m)
+    }
+}
+
+priv fn judge(p: bandage.project.Project, m: Mark, mut sink: bandage.finding.Sink) {
+    let file: view bandage.project.File = p.files[m.file.to_u64()]
+    let path = file.path.clone()
+    for word in m.unknown {
+        let message = if word.starts_with(bandage.orders.WORD) { "`$word` is not a comment bandage knows; use `${bandage.orders.WORD}-next-line` or `${bandage.orders.WORD}-file`" } else { "no rule is called `$word`" }
+        sink.add(.StaleSuppression, path, m.line, m.line, word, message)
+    }
+    if m.all && !m.hit && p.groups.len() == 4 && !p.incomplete { sink.add(.StaleSuppression, path, m.line, m.line, "all rules", "nothing here needs suppressing") }
+    for n in m.rules {
+        if n.hit { continue }
+        let code = n.rule.code()
+        if n.rule.info().group is .Meta {
+            sink.add(.StaleSuppression, path, m.line, m.line, code, "`$code` cannot be suppressed; turn it off in bandage.toml")
+        } else if can_judge(p, n.rule, file.in_tests) {
+            sink.add(.StaleSuppression, path, m.line, m.line, code, "no `$code` finding here to suppress")
+        }
+    }
+    if !m.has_reason && m.unknown.len() == 0 { sink.add(.MissingReason, path, m.line, m.line, "line ${m.line}", "add ` -- ` and the reason") }
+}
+
+priv fn can_judge(p: bandage.project.Project, rule: bandage.rules.Rule, in_tests: bool) -> bool {
+    let group = rule.info().group
+    if !p.groups.contains(group) || p.config.severity_of(rule) is .Off { return false }
+    !(p.incomplete && group is .Dead) && !(in_tests && group is .Duplication && !p.config.include_tests)
+}

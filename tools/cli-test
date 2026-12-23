@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Run the built ./bandage on small projects made on the fly: exit codes, formats, files and git.
+
+usage: tools/cli-test
+"""
+import concurrent.futures, json, os, pathlib, shutil, subprocess, sys, tempfile, threading
+
+BANDAGE = str(pathlib.Path(__file__).resolve().parent.parent / "bandage")
+APP = 'Package { name: "app", entry: "app.main" }\n'
+MAIN = "namespace app\npub fn main() { live() }\nfn live() {}\n"
+BODY = "".join(f"    let v{i} = x * {i} + v{i - 1} - {i * 7}\n" for i in range(1, 12)).replace("v0", "x")
+failures = []
+
+def check(label, got, want):
+    if got != want: failures.append(f"{label}\n  got  {got!r}\n  want {want!r}")
+
+def run(cwd, *args, **env):
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "BANDAGE_"))}
+    return subprocess.run([BANDAGE, *args], cwd=cwd, capture_output=True, text=True, env={**clean, **env})
+
+def write(root, files):
+    for name, text in files.items():
+        path = pathlib.Path(root, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+def git(root, *args):
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", root, *who, *args], check=True, capture_output=True)
+
+def project(files):
+    root = tempfile.TemporaryDirectory(prefix="bandage-")
+    write(root.name, {"package.blood": APP, "main.blood": MAIN, **files})
+    return root
+
+def ids(result): return sorted(f["id"] for f in json.loads(result.stdout)["findings"])
+
+def exit_codes():
+    with project({}) as d:
+        check("clean", run(d).returncode, 0)
+        write(d, {"main.blood": MAIN + "fn dead() {}\n"})
+        check("error finding", run(d).returncode, 1)
+        check("never", run(d, "--fail-on", "never").returncode, 0)
+        write(d, {"main.blood": MAIN + "enum E { A }\nconst C: u32 = 1\n", "bandage.toml": '[rules]\nunused-type = "warn"\nunused-const = "warn"\n'})
+        check("only warnings", run(d).returncode, 0)
+        check("fail on warnings", run(d, "--fail-on", "warn").returncode, 1)
+        for args in (["--nope"], ["--format", "xml"], ["explain", "nope"], ["trace", "nope"], [d + "/absent"], ["--config", "absent.toml"], ["--baseline", "absent.json"]):
+            r = run(d, *args)
+            check(f"bad {args[0]}", (r.returncode, r.stdout, r.stderr != ""), (2, "", True))
+        for option, value, wanted in (("--min-tokens", "9", "a whole number from 10 to 1000000"), ("--min-lines", "0", "a whole number from 1 to 1000000"), ("--threshold", "nan", "a percentage from 0 to 100")):
+            r = run(d, option, value)
+            check(f"bad {option}", (r.returncode, r.stderr), (2, f"bandage: {option}: expected {wanted}\n"))
+        write(d, {"bandage.toml": '[rules]\nunused-functoin = "off"\n'})
+        r = run(d)
+        check("config typo", (r.returncode, r.stderr), (2, "bandage: bandage.toml: unknown rule `unused-functoin`\n"))
+        r = run(d, "--format", "json")
+        check("json error", (r.returncode, json.loads(r.stdout)["error"]), (2, "bandage.toml: unknown rule `unused-functoin`"))
+    with tempfile.TemporaryDirectory(prefix="bandage-") as d: check("no project", run(d).returncode, 2)
+
+def places():
+    # A file beside the directory and after it by name: directories are listed one level at a time.
+    with project({"z.blood": "namespace app.z\n", "src/a.blood": "namespace app.a\nfn old() {}\npub fn go() {}\n", "main.blood": "namespace app\npub fn main() { app.a.go() }\nfn dead() {}\n"}) as d:
+        check("from below", run(d + "/src", "..", "--format", "compact").stdout.splitlines()[0].split(":")[0], "../main.blood")
+        check("only what is here", ids(run(d + "/src", "--format", "json")), ["unused-function:src/a.blood:app.a.old"])
+        with tempfile.TemporaryDirectory(prefix="bandage-") as other:
+            check("from elsewhere", run(other, d, "--format", "compact").stdout.splitlines()[0].split(":")[0], os.path.realpath(d) + "/main.blood")
+        check("part", run(d, "src", "--format", "compact").stdout, "src/a.blood:2: error unused-function: `app.a.old`: nothing uses this function\n")
+        check("one file", ids(run(d, "main.blood", "--format", "json")), ["unused-function:main.blood:app.dead"])
+        pathlib.Path(d, "loop").symlink_to(d)
+        check("links are not followed", len(ids(run(d, "--format", "json"))), 2)
+
+def complexity():
+    steps = "".join("    " * (i + 1) + f"if x > {i} {{\n" for i in range(8)) + "".join("    " * (i + 1) + "}\n" for i in reversed(range(8)))
+    with project({"main.blood": "namespace app\npub fn main() { hard(3) }\nfn hard(x: u32) {\n" + steps + "}\n"}) as d:
+        hard = ["high-complexity:main.blood:app.hard"]
+        full = run(d, "--format", "json", "--fail-on", "warn")
+        check("counted in a full run", (ids(full), json.loads(full.stdout)["summary"]["complex_functions"], full.returncode), ([], 1, 0))
+        check("listed on its own", ids(run(d, "complexity", "--format", "json")), hard)
+        run(d, "--save-baseline", "b.json")
+        check("known to a baseline", ids(run(d, "complexity", "--baseline", "b.json", "--format", "json")), [])
+        write(d, {"bandage.toml": '[rules]\nhigh-complexity = "error"\n'})
+        check("an error stays", ids(run(d, "--format", "json")), hard)
+
+def typos():
+    with project({"bandage.toml": '[[boundary]]\nto = "app.lvie"\nonly_from = ["app"]\n[[boundary]]\nto = "std.sys.Process.exit"\nonly_from = ["app"]\n'}) as d:
+        r = run(d)
+        check("misspelt boundary", (r.returncode, "nothing is called `app.lvie`" in r.stderr, "std" in r.stderr), (0, True, False))
+
+def broken_pipe():
+    with project({"main.blood": MAIN + "".join(f"fn dead{i}() {{}}\n" for i in range(20000))}) as d:
+        p = subprocess.Popen([BANDAGE, "--format", "compact"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.readline()
+        p.stdout.close()
+        check("closed pipe", (p.stderr.read(), p.wait()), (b"", 1))
+
+def baseline():
+    with project({"main.blood": MAIN + "fn dead() {}\n"}) as d:
+        check("save", run(d, "--save-baseline", "b.json").returncode, 0)
+        first = pathlib.Path(d, "b.json").read_text()
+        run(d, "--save-baseline", "b.json")
+        check("saving twice", pathlib.Path(d, "b.json").read_text(), first)
+        check("hidden", run(d, "--baseline", "b.json").returncode, 0)
+        write(d, {"main.blood": MAIN + "fn other() {}\n"})
+        r = run(d, "--baseline", "b.json", "--format", "json")
+        check("new", (ids(r), json.loads(r.stdout)["summary"]["gone"]), (["unused-function:main.blood:app.other"], 1))
+
+def odd_names():
+    with project({"foo\n::warning::x\x1b[31m.blood": "fn dead() {}\n"}) as d:
+        for form in ("human", "compact", "github"):
+            out = run(d, "--format", form, "--color", "never").stdout
+            check(f"a file name in {form}", ("\x1b" in out, "\n::warning" in out, "31m.blood" in out), (False, False, True))
+        check("a file name in trace", "\x1b" in run(d, "trace", "dead").stdout, False)
+
+def init():
+    with project({}) as d:
+        check("init", run(d, "init").returncode, 0)
+        check("its config is accepted", run(d).returncode, 0)
+        text = pathlib.Path(d, "bandage.toml").read_text()
+        check("init again", (run(d, "init").returncode, pathlib.Path(d, "bandage.toml").read_text()), (2, text))
+        # Every line it comments out must itself be valid.
+        write(d, {"bandage.toml": "\n".join(l[2:] if l.startswith("# ") and (" = " in l or l.startswith("# [")) else l for l in text.splitlines())})
+        check("uncommented", run(d).returncode, 0)
+
+def audit():
+    with project({"main.blood": MAIN + "fn legacy() {}\n", "b.blood": "namespace app.b\npub fn go() {}\n"}) as d:
+        check("no repository", run(d, "audit", GIT_CEILING_DIRECTORIES=str(pathlib.Path(d).parent)).returncode, 2)
+        git(d, "init", "-q", "-b", "main")
+        git(d, "add", "."); git(d, "commit", "-qm", "one")
+        r = run(d, "audit")
+        check("nothing changed", (r.returncode, "no new findings" in r.stdout, "2 already there" in r.stdout), (0, True, True))
+        write(d, {"new.blood": "namespace app.new\nfn spare() {}\n"})
+        check("untracked file", ids(run(d, "audit", "--format", "json")), ["unused-function:new.blood:app.new.spare"])
+        git(d, "checkout", "-qb", "work"); git(d, "add", "."); git(d, "commit", "-qm", "two")
+        check("branch against main", ids(run(d, "audit", "--format", "json")), ["unused-function:new.blood:app.new.spare"])
+        check("against HEAD", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), [])
+        check("base from the environment", ids(run(d, "audit", "--format", "json", BANDAGE_BASE="HEAD")), [])
+        check("inside a hook", ids(run(d, "audit", "--format", "json", GIT_DIR=".git", GIT_INDEX_FILE=".git/other")), ["unused-function:new.blood:app.new.spare"])
+        git(d, "mv", "main.blood", "start.blood")
+        check("renamed file", ids(run(d, "audit", "--base", "HEAD", "--format", "json")), [])
+        for ref in ("nope", "--output=x"): check(f"base {ref}", run(d, "audit", f"--base={ref}").returncode, 2)
+    with tempfile.TemporaryDirectory(prefix="bandage-") as d:
+        # The project is a directory of the repository, and its path needs quoting.
+        root = d + "/my app"
+        write(root, {"package.blood": APP, "main.blood": MAIN.replace("live() }", "live(); app.b.go() }"), "b é.blood": "namespace app.b\npub fn go() {}\n"})
+        write(d, {"outside.blood": "namespace x\nfn y() {}\n"})
+        git(d, "init", "-q", "-b", "main"); git(d, "add", "."); git(d, "commit", "-qm", "one")
+        write(root, {"main.blood": MAIN})
+        write(d, {"outside.blood": "namespace x\n"})
+        check("caller deleted, project below the repository", ids(run(root, "audit", "--format", "json")), ["unused-function:b é.blood:app.b.go"])
+        os.remove(root + "/b é.blood")
+        check("deleted file", ids(run(root, "audit", "--format", "json")), [])
+
+def watch():
+    with project({}) as d:
+        root = d + "/app"
+        write(root, {"package.blood": APP, "main.blood": MAIN})
+        p = subprocess.Popen([BANDAGE, "watch", "app"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        # A line that never comes would be waited for.
+        limit = threading.Timer(20, p.kill)
+        limit.start()
+        def lines(n): return [p.stdout.readline().split(" (")[0].rstrip() for _ in range(n)]
+        check("watch starts", lines(4), ["no findings in 2 files", "0.0% duplicated", "", "watching; Ctrl-C stops"])
+        write(root, {"b.blood": "namespace app.b\nfn dead() {}\n"})
+        check("watch: a new file", lines(2), ["app/b.blood: 1 error, 0 warnings", "  + app/b.blood:2  error unused-function  app.b.dead"])
+        write(root, {"bandage.toml": "nope = 1\n"})
+        check("watch: a bad config", lines(1), ["bandage: app/bandage.toml: unknown key `nope`"])
+        os.remove(root + "/b.blood"); os.remove(root + "/bandage.toml")
+        check("watch: a file gone", lines(2), ["app/b.blood: no findings", "  - app/b.blood:2  error unused-function  app.b.dead"])
+        shutil.rmtree(root)
+        check("watch: no project left", ("".join(p.stdout.read().splitlines()[-1:]).endswith("/app is gone"), p.wait(10)), (True, 2))
+        limit.cancel()
+
+def formats():
+    twice = MAIN + "".join(f"pub fn {n}(x: u32) -> u32 {{\n{BODY}    v11\n}}\n" for n in ("one", "two"))
+    with project({"main.blood": twice}) as d:
+        r = run(d, "dupes", "--format", "json")
+        doc = json.loads(r.stdout)
+        check("clone", (len(doc["findings"]), len(doc["findings"][0]["related"]), r.returncode), (1, 2, 0))
+        check("threshold", run(d, "duplication", "--threshold", "10").returncode, 1)
+        check("over is said", "over the limit of 10" in run(d, "duplication", "--threshold", "10").stdout, True)
+        check("sarif", json.loads(run(d, "--format", "sarif").stdout)["version"], "2.1.0")
+        check("no color in a pipe", "\x1b" in run(d).stdout, False)
+        check("same twice", run(d, "--format", "json").stdout, run(d, "--format", "json").stdout)
+
+def attempt(test):
+    try: test()
+    except Exception as e: failures.append(f"{test.__name__}\n  stopped with {e!r}")
+
+# Most of the time goes to waiting for processes.
+tests = (exit_codes, places, complexity, typos, broken_pipe, baseline, odd_names, init, audit, watch, formats)
+with concurrent.futures.ThreadPoolExecutor(4) as pool: list(pool.map(attempt, tests))
+print("\n".join(failures) or "ok")
+sys.exit(1 if failures else 0)

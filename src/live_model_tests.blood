@@ -1,0 +1,257 @@
+/// Watch mode against changes at any moment, also between listing the files and reading them. The random tests change
+/// files only while nothing looks.
+namespace bandage.live
+
+/// A file, one of the same name in two directories, a config, and a `workspace.blood`, which is absent or none. A file is
+/// absent (0) or has one of two texts.
+@derive(Eq, Hash, Copy)
+priv struct Disk { a: u8, lib: u8, moved: u8, config: u8, workspace: u8 }
+
+/// Listed, but not there when it was read.
+priv const MISSED: u8 = 3
+/// The config or `workspace.blood` that is none.
+priv const BROKEN: u8 = 2
+
+/// What was said of the disk, one flag for each thing.
+@derive(Eq, Hash, Copy)
+priv struct Told { a: bool, lib: bool, moved: bool, lib_dir: bool, moved_dir: bool, config: bool, workspace: bool, all: bool }
+
+priv const NOTHING: Told = Told { a: false, lib: false, moved: false, lib_dir: false, moved_dir: false, config: false, workspace: false, all: false }
+
+@derive(Eq, Hash, Copy)
+priv struct State {
+    disk: Disk
+    /// Still on its way from the system.
+    queue: Told
+    named: Told
+    /// The disk when it was listed, if it has not been read yet.
+    listed: Option<Disk>
+    /// What the findings are of, or that there are none.
+    shown: Option<Disk>
+    edits: u8
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Act { SaveA(u8), SaveLib(u8), Move, SaveConfig(u8), SaveWorkspace(u8), Overflow, List, Read }
+
+@derive(Copy)
+priv enum Bug { None, ForgetsOnFailure, ListsBeforeNaming, IgnoresOverflow }
+
+@derive(Copy)
+priv struct Watching { edits: u8, bug: Bug }
+
+priv const START: Disk = Disk { a: 1, lib: 1, moved: 2, config: 0, workspace: 0 }
+
+priv fn join(x: Told, y: Told) -> Told {
+    Told { a: x.a || y.a, lib: x.lib || y.lib, moved: x.moved || y.moved, lib_dir: x.lib_dir || y.lib_dir, moved_dir: x.moved_dir || y.moved_dir, config: x.config || y.config,
+        workspace: x.workspace || y.workspace, all: x.all || y.all }
+}
+
+/// What reading one file gives, when it was listed or not.
+priv fn seen(listed: u8, now: u8) -> u8 { if listed == 0 { 0 } else if now == 0 { MISSED } else { now } }
+
+/// Whether the listing alone tells of a change.
+priv fn differs(was: u8, listed: u8) -> bool { (was == 0) != (listed == 0) }
+
+/// The findings after a read, or none.
+priv fn read_all(at: Disk, now: Disk) -> Option<Disk> {
+    if at.workspace == BROKEN { return .None }
+    .Some(Disk { a: seen(at.a, now.a), lib: seen(at.lib, now.lib), moved: seen(at.moved, now.moved), config: at.config, workspace: 0 })
+}
+
+priv fn read(s: State, at: Disk, bug: Bug) -> State {
+    let n = s.named
+    let next = match s.shown {
+        .Some(was) if !n.all && at.workspace == 0 && at.config == was.config => {
+            Option.Some(Disk {
+                a: if n.a || differs(was.a, at.a) { seen(at.a, s.disk.a) } else { was.a }
+                lib: if n.lib || n.lib_dir || differs(was.lib, at.lib) { seen(at.lib, s.disk.lib) } else { was.lib }
+                moved: if n.moved || n.moved_dir || differs(was.moved, at.moved) { seen(at.moved, s.disk.moved) } else { was.moved }
+                config: at.config
+                workspace: 0
+            })
+        }
+        _ => read_all(at, s.disk)
+    }
+    State { shown: next, named: if next is .None && !(bug is .ForgetsOnFailure) { n } else { NOTHING }, listed: .None, ..s }
+}
+
+impl verify.Model<State, Act> for Watching {
+    fn init(m: Self, mut out: Vec<State>) {
+        out.push(State { disk: START, queue: NOTHING, named: NOTHING, listed: .None, shown: .Some(START), edits: m.edits })
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<Act>) {
+        for i: u64 in 0..3 {
+            out.push(.SaveA(i.to_u8()))
+            out.push(.SaveLib(i.to_u8()))
+            out.push(.SaveConfig(i.to_u8()))
+        }
+        out.push(.Move)
+        out.push(.SaveWorkspace(0))
+        out.push(.SaveWorkspace(BROKEN))
+        out.push(.Overflow)
+        out.push(.List)
+        out.push(.Read)
+    }
+
+    fn step(m: Self, s: State, a: Act) -> Option<State> {
+        if !(a is .Overflow | .List | .Read) {
+            if s.edits == 0 { return .None }
+            let next = State { edits: s.edits - 1, ..s }
+            match a {
+                .SaveA(v) => { next.disk.a = v; next.queue.a = true }
+                .SaveLib(v) => { next.disk.lib = v; next.queue.lib = true }
+                .SaveConfig(v) => { next.disk.config = v; next.queue.config = true }
+                .SaveWorkspace(v) => { next.disk.workspace = v; next.queue.workspace = true }
+                // There and back.
+                _ => { next.disk.lib = s.disk.moved; next.disk.moved = s.disk.lib; next.queue.lib_dir = true; next.queue.moved_dir = true }
+            }
+            // A change that is none would only cost states.
+            return if next.disk == s.disk { .None } else { .Some(next) }
+        }
+        match a {
+            // The system drops what it had to say and only says that it did.
+            .Overflow => if s.queue == NOTHING || s.queue.all { .None } else { .Some(State { queue: Told { all: !(m.bug is .IgnoresOverflow), ..NOTHING }, ..s }) }
+            .List => {
+                if s.queue == NOTHING || s.listed is .Some(_) { return .None }
+                let named = join(s.named, s.queue)
+                // The next look then has nothing to go by.
+                let next = State { queue: NOTHING, named: if m.bug is .ForgetsOnFailure && s.disk.config == BROKEN { NOTHING } else { named }, ..s }
+                if s.disk.config != BROKEN { next.listed = .Some(s.disk) }
+                .Some(next)
+            }
+            _ => {
+                let .Some(at) = s.listed else { return .None }
+                // What was said while it read is taken for known.
+                let from = if m.bug is .ListsBeforeNaming { State { queue: NOTHING, ..s } } else { s }
+                .Some(read(from, at, m.bug))
+            }
+        }
+    }
+
+    fn check(_m: Self, s: State, mut out: Vec<verify.FailureId>) {
+        let is_quiet = s.queue == NOTHING && s.listed is .None && s.disk.config != BROKEN && s.disk.workspace != BROKEN
+        if is_quiet && s.shown != .Some(s.disk) { out.push(verify.FailureId.invariant("quiet", .Custom("stale"))) }
+    }
+}
+
+impl verify.Named<Act> for Watching {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .SaveA(v) => "a=$v"
+            .SaveLib(v) => "lib/b=$v"
+            .SaveConfig(v) => "config=$v"
+            .SaveWorkspace(v) => "workspace=$v"
+            .Move => "move"
+            .Overflow => "overflow"
+            .List => "list"
+            .Read => "read"
+        }
+    }
+}
+
+priv fn explored(edits: u8, bug: Bug) -> verify.Proof<Act> { verify.spec<Watching, State, Act>(Watching { edits, bug }).try_explore(.{ name: "watch" }).verdict }
+
+test "what is shown catches up with the disk, whenever it changes" { explored(4, .None).assert_proved() }
+
+test "the model of watch mode sees what could go wrong" {
+    verify.assert_all_break([
+        verify.breaks("forgets on failure", explored(3, .ForgetsOnFailure), .{}),
+        verify.breaks("lists before naming", explored(3, .ListsBeforeNaming), .{}),
+        verify.breaks("ignores overflow", explored(3, .IgnoresOverflow), .{}),
+    ])
+}
+
+priv const CONFIGS: [str; 3] = ["", "[complexity]\nmax = 1\n", "nope = 1\n"]
+
+priv fn files_of(d: Disk) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("main.blood", "namespace app\npub fn main() { if true { if true {} } }\n"), ("package.blood", "Package { name: \"app\", entry: \"app.main\" }")]
+    // Faulty, since such findings are told even of a project with files missing.
+    for (path, v) in [("a.blood", d.a), ("lib/b.blood", d.lib), ("moved/b.blood", d.moved)] { if v != 0 && v != MISSED { out.push((path.clone(), if v == 1 { "namespace app\nfn (\n" } else { "namespace app\n\nfn (\n" })) } }
+    if d.workspace == BROKEN { out.push(("workspace.blood", "fn no() {}")) }
+    if d.config != 0 { out.push((bandage.source.CONFIG.clone(), CONFIGS[d.config.to_u64()].clone())) }
+    out
+}
+
+priv fn names_of(q: Told) -> Vec<str> {
+    [path.clone() for (path, is_said) in [("a.blood", q.a), ("lib/b.blood", q.lib), ("moved/b.blood", q.moved), ("lib", q.lib_dir), ("moved", q.moved_dir), (bandage.source.CONFIG, q.config), ("workspace.blood", q.workspace), ("", q.all)] if is_said]
+}
+
+priv fn told_of(names: Set<str>) -> Told {
+    Told { a: names.contains("a.blood"), lib: names.contains("lib/b.blood"), moved: names.contains("moved/b.blood"), lib_dir: names.contains("lib"), moved_dir: names.contains("moved"), config: names.contains(bandage.source.CONFIG),
+        workspace: names.contains("workspace.blood"), all: names.contains("") }
+}
+
+/// The files as `load` lists them, with those that are gone by the time they are read.
+priv fn source_of(d: Disk) -> bandage.source.Source {
+    bandage.source.of(files_of(Disk { a: std.num.min(d.a, 1), lib: std.num.min(d.lib, 1), moved: std.num.min(d.moved, 1), ..d }))
+}
+
+priv fn open_at(d: Disk) -> Option<Live> {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files_of(d)) } {
+        let source = source_of(d)
+        try { .Some(Live.open(source, bandage.config.parse(source.config ?? "")?, bandage.check.EVERYTHING.to_vec())?) } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => .None }
+    }
+}
+
+priv fn told(l: Live) -> str { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { bandage.world.told(l.report()) } }
+
+/// The real thing. What changes on the disk is the model's word; what is known and shown is not.
+priv struct Real {
+    model: Watching
+    at: State
+    live: Live
+    listed: Option<bandage.source.Source>
+    /// Which disk a fresh run would say this of.
+    disks: Map<str, Disk>
+}
+
+priv fn real(model: Watching) -> Option<Real> {
+    let disks: Map<str, Disk> = Map.new()
+    for a: u64 in 0..4 { for lib: u64 in 0..4 { for moved: u64 in 0..4 { for config: u64 in 0..2 {
+        let d = Disk { a: a.to_u8(), lib: lib.to_u8(), moved: moved.to_u8(), config: config.to_u8(), workspace: 0 }
+        if open_at(d) is .Some(l) { disks.insert(told(l), d) }
+    } } } }
+    // Each disk has a report of its own, or the test could not tell them apart.
+    if disks.len() != 128 { return .None }
+    let .Some(live) = open_at(START) else { return .None }
+    .Some(Real { model, at: State { disk: START, queue: NOTHING, named: NOTHING, listed: .None, shown: .Some(START), edits: model.edits }, live: move live, listed: .None, disks: move disks })
+}
+
+impl verify.Sut<State, Act> for Real {
+    fn reset(mut r: Self) {
+        r.at = State { disk: START, queue: NOTHING, named: NOTHING, listed: .None, shown: .Some(START), edits: r.model.edits }
+        if open_at(START) is .Some(l) { r.live = move l }
+        r.listed = .None
+    }
+
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(r.model, r.at, a) else { fail verify.Refused {} }
+        match a {
+            .List => {
+                for name in names_of(r.at.queue) { r.live.named.insert(name.clone()) }
+                if r.at.disk.config != BROKEN { r.listed = .Some(source_of(r.at.disk)) }
+            }
+            .Read => {
+                let .Some(source) = std.mem.replace(mut r.listed, .None) else { fail verify.Refused {} }
+                let is_read = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files_of(r.at.disk)) } {
+                    try { let _ = r.live.follow(source, bandage.config.parse(source.config ?? "")?)?; true } catch { bandage.config.Bad { .. } | bandage.project.Bad { .. } => false }
+                }
+                next.shown = if is_read { r.disks.lookup(told(r.live)) } else { .None }
+            }
+            _ => {}
+        }
+        next.named = told_of(r.live.named)
+        r.at = next
+    }
+
+    fn observe(r: Self) -> State { r.at }
+}
+
+test "the real watch mode does what the model does" {
+    let model = Watching { edits: 2, bug: .None }
+    let spec = verify.spec<Watching, State, Act>(model)
+    let space = spec.explore(.{ name: "watch" })
+    if move real(model) is .Some(r) { spec.conform(space, mut r, .{ name: "watch" }) } else { assert false }
+}

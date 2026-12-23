@@ -1,0 +1,347 @@
+/// Cycles, and the layering a project declares.
+namespace bandage.arch
+
+/// The first use that ties two units together.
+@derive(Copy)
+priv struct Edge { from: u32, to: u32, node: u32, target: u32, line: u32 }
+
+pub fn check(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
+    let units = p.packages.len()
+    cycles(p, g, package_edges(p, g), units, .PackageCycle, mut sink)
+    cycles(p, g, namespace_edges(p, g), g.trie.sym.len(), .NamespaceCycle, mut sink)
+    internals(p, g, mut sink)
+    boundaries(p, g, config, mut sink)
+}
+
+/// Uses by code outside tests that surely leave the item's namespace.
+priv fn each_use(p: bandage.project.Project, g: bandage.graph.Graph, body: (u32, bandage.graph.Node, bandage.graph.Use, bandage.graph.Node) -> ()) {
+    for i in 0..g.nodes.len().to_u32() {
+        let n = g.nodes[i.to_u64()]
+        if n.kind is .Test || p.files[n.file.to_u64()].in_tests || p.files[n.file.to_u64()].ignored { continue }
+        for use in g.uses_of(n) {
+            if use.sure { body(i, n, use, g.nodes[use.node.to_u64()]) }
+        }
+    }
+}
+
+priv fn package_edges(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let seen: Set<u64> = Set.new()
+    each_use(p, g, { i, n, use, to =>
+        if n.pkg != to.pkg && p.packages[n.pkg.to_u64()].name != p.packages[to.pkg.to_u64()].name && seen.insert(bandage.graph.key(n.pkg, to.pkg)) {
+            out.push(Edge { from: n.pkg, to: to.pkg, node: i, target: use.node, line: use.line })
+        }
+    })
+    out
+}
+
+/// A namespace and its ancestors are left out: a type in `app` that `app.view` shows is no cycle.
+priv fn namespace_edges(p: bandage.project.Project, g: bandage.graph.Graph) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let seen: Set<u64> = Set.new()
+    each_use(p, g, { i, n, use, to =>
+        let space = g.trie.space_of(to.at)
+        if n.pkg == to.pkg && n.space != space && !seen.contains(bandage.graph.key(n.space, space)) {
+            seen.insert(bandage.graph.key(n.space, space))
+            if !g.trie.under(n.space, space) && !g.trie.under(space, n.space) {
+                out.push(Edge { from: n.space, to: space, node: i, target: use.node, line: use.line })
+            }
+        }
+    })
+    out
+}
+
+/// Edges by their source: `edges[order[k]]` for `k` in `starts[n]..starts[n + 1]`.
+priv struct Out { starts: Vec<u32>, order: Vec<u32> }
+
+priv fn by_source(edges: Vec<Edge>, units: u64) -> Out {
+    let starts: Vec<u32> = Vec.filled(units + 1, 0)
+    for e in edges { starts[e.from.to_u64() + 1] += 1 }
+    for i in 0..units { starts[i + 1] += starts[i] }
+    let next = starts.clone()
+    let order: Vec<u32> = Vec.filled(edges.len(), 0)
+    for i in 0..edges.len() {
+        let from = edges[i].from.to_u64()
+        order[next[from].to_u64()] = i.to_u32()
+        next[from] += 1
+    }
+    Out { starts, order }
+}
+
+priv fn cycles(p: bandage.project.Project, g: bandage.graph.Graph, edges: Vec<Edge>, units: u64, rule: bandage.rules.Rule, mut sink: bandage.finding.Sink) {
+    let out = by_source(edges, units)
+    for group in components(edges, out, units) {
+        let names: Vec<str> = [unit_name(p, g, rule, u) for u in group]
+        let ring = shortest_loop(edges, out, group)
+        let related: Vec<bandage.finding.Place> = []
+        let steps: Vec<str> = []
+        for e in ring {
+            let edge = edges[e.to_u64()]
+            let from = unit_name(p, g, rule, edge.from)
+            let path = p.files[g.nodes[edge.node.to_u64()].file.to_u64()].path
+            related.push(bandage.finding.Place {
+                path: path.clone(), line: edge.line, end_line: edge.line
+                note: "$from uses ${g.name_of(p.names, edge.target)}"
+            })
+            steps.push(from)
+        }
+        steps.push(steps[0].clone())
+        names.sort()
+        let what = if rule is .PackageCycle { "packages" } else { "namespaces" }
+        let loop_text = std.text.join(steps, " -> ")
+        let message = if ring.len() == group.len() { loop_text } else { "$loop_text, in a knot of ${group.len()} $what" }
+        let first = related[0].clone()
+        sink.add_with(rule, first.path, first.line, first.line, group_name(names), message, group.len().to_u32(), move related)
+    }
+}
+
+/// The members, or for a large group the first and a hash of them all.
+priv fn group_name(names: Vec<str>) -> str {
+    let all = std.text.join(names, " + ")
+    if names.len() <= 6 { return all }
+    "${names[0]} + ${names.len() - 1} more (${bandage.finding.digest(all)})"
+}
+
+priv fn unit_name(p: bandage.project.Project, g: bandage.graph.Graph, rule: bandage.rules.Rule, u: u32) -> str {
+    if rule is .PackageCycle { p.packages[u.to_u64()].name.clone() } else { g.trie.path_text(p.names, u) }
+}
+
+/// Tarjan's strongly connected components of two or more, each sorted.
+// bandage-ignore-next-line high-complexity -- one loop is the algorithm; pieces would share all of its state
+priv fn components(edges: Vec<Edge>, out: Out, units: u64) -> Vec<Vec<u32>> {
+    let none: u32 = bandage.graph.NONE
+    let found: Vec<Vec<u32>> = []
+    let index: Vec<u32> = Vec.filled(units, none)
+    let low: Vec<u32> = Vec.filled(units, 0)
+    let on: Vec<bool> = Vec.filled(units, false)
+    let next: Vec<u32> = out.starts.clone()
+    let stack: Vec<u32> = []
+    let count: u32 = 0
+    for root in 0..units {
+        if index[root] != none || out.starts[root] == out.starts[root + 1] { continue }
+        let calls: Vec<u32> = [root.to_u32()]
+        while calls.len() > 0 {
+            let u = calls[calls.len() - 1]
+            let i = u.to_u64()
+            if index[i] == none {
+                index[i] = count
+                low[i] = count
+                count += 1
+                stack.push(u)
+                on[i] = true
+            }
+            if next[i] < out.starts[i + 1] {
+                let v = edges[out.order[next[i].to_u64()].to_u64()].to
+                next[i] += 1
+                if index[v.to_u64()] == none { calls.push(v) }
+                else if on[v.to_u64()] { low[i] = std.num.min(low[i], index[v.to_u64()]) }
+                continue
+            }
+            let _ = calls.try_pop()
+            if calls.len() > 0 {
+                let up = calls[calls.len() - 1].to_u64()
+                low[up] = std.num.min(low[up], low[i])
+            }
+            if low[i] != index[i] { continue }
+            let group: Vec<u32> = []
+            while stack.try_pop() is .Some(v) {
+                on[v.to_u64()] = false
+                group.push(v)
+                if v == u { break }
+            }
+            if group.len() > 1 {
+                group.sort()
+                found.push(move group)
+            }
+        }
+    }
+    found
+}
+
+/// The edges of a shortest way round, over every member as a start.
+priv fn shortest_loop(edges: Vec<Edge>, out: Out, group: Vec<u32>) -> Vec<u32> {
+    let best: Vec<u32> = []
+    let inside: Set<u32> = Set.new()
+    for u in group { inside.insert(u) }
+    // Every member of a huge knot as a start would be quadratic, and a few find a short loop.
+    let starts = std.num.min(group.len(), 64)
+    for s in 0..starts {
+        let ring = loop_from(edges, out, inside, group[s])
+        if ring.len() > 0 && (best.len() == 0 || ring.len() < best.len()) { best = move ring }
+        if best.len() == 2 { break }
+    }
+    best
+}
+
+/// Breadth first from `from` until an edge leads back to it.
+priv fn loop_from(edges: Vec<Edge>, out: Out, inside: Set<u32>, from: u32) -> Vec<u32> {
+    let came: Map<u32, u32> = Map.new()
+    let queue: Vec<u32> = [from]
+    let k: u64 = 0
+    while k < queue.len() {
+        let u = queue[k].to_u64()
+        k += 1
+        for e in out.starts[u]..out.starts[u + 1] {
+            let edge = out.order[e.to_u64()]
+            let to = edges[edge.to_u64()].to
+            if to == from { return path_back(edges, came, edge, from) }
+            if inside.contains(to) && !came.contains(to) {
+                came.insert(to, edge)
+                queue.push(to)
+            }
+        }
+    }
+    []
+}
+
+priv fn path_back(edges: Vec<Edge>, came: Map<u32, u32>, last: u32, from: u32) -> Vec<u32> {
+    let ring: Vec<u32> = [last]
+    let at = edges[last.to_u64()].from
+    while at != from && came.lookup(at) is .Some(edge) {
+        ring.push(edge)
+        at = edges[edge.to_u64()].from
+    }
+    ring.reverse()
+    ring
+}
+
+/// `<pkg>.internal` used by another package.
+priv fn internals(p: bandage.project.Project, g: bandage.graph.Graph, mut sink: bandage.finding.Sink) {
+    let .Some(internal) = p.names.find("internal") else { return }
+    let seen: Set<u64> = Set.new()
+    each_use(p, g, { i, n, use, to =>
+        if n.pkg != to.pkg && has_segment(g.trie, g.trie.space_of(to.at), internal) && seen.insert(bandage.graph.key(i, use.node)) {
+            let target = g.name_of(p.names, use.node)
+            let owner = p.packages[to.pkg.to_u64()].name
+            sink.add(.InternalUse, p.files[n.file.to_u64()].path, use.line, use.line, "${label(p, g, n, i)} -> $target", "`$target` is internal to `$owner`")
+        }
+    })
+}
+
+priv fn has_segment(t: bandage.graph.Trie, at: u32, sym: u32) -> bool {
+    let n = at
+    while n != bandage.graph.NONE {
+        if t.sym[n.to_u64()] == sym { return true }
+        n = t.up[n.to_u64()]
+    }
+    false
+}
+
+/// An impl has no name, so its namespace stands in.
+priv fn label(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node, i: u32) -> str {
+    if n.at == bandage.graph.NONE { "impl in ${g.trie.path_text(p.names, n.space)}" } else { g.name_of(p.names, i) }
+}
+
+/// Dotted containment: `app.view` holds `app.view` and `app.view.x`, not `app.viewer`.
+pub fn within(name: str, space: str) -> bool {
+    name.starts_with(space) && (name.len() == space.len() || name.byte(space.len()) == '.')
+}
+
+priv fn boundaries(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config, mut sink: bandage.finding.Sink) {
+    if config.boundaries.len() == 0 && config.layers.len() == 0 { return }
+    let seen: Set<str> = Set.new()
+    for i in 0..g.nodes.len().to_u32() {
+        let n = g.nodes[i.to_u64()]
+        let file: view bandage.project.File = p.files[n.file.to_u64()]
+        if n.kind is .Test || file.in_tests || file.ignored { continue }
+        let from = g.trie.path_text(p.names, n.space)
+        if !is_judged(config, from) { continue }
+        let user = Target { name: from.clone(), package: p.packages[n.pkg.to_u64()].name.clone(), line: 0 }
+        for target in targets(p, g, n) {
+            let .Some((rule, limit)) = broken(config, user, target) else { continue }
+            let name = "${label(p, g, n, i)} -> $limit"
+            if seen.insert("${file.path}:$name") { sink.add(.BoundaryViolation, file.path, target.line, target.line, name, "`$from` uses `${target.name}`: $rule") }
+        }
+    }
+}
+
+priv fn is_judged(config: bandage.config.Config, from: str) -> bool {
+    for b in config.boundaries { if b.to != "" || within(from, b.from) { return true } }
+    layer_of(config, from) is .Some(_)
+}
+
+/// A definition or namespace, and the package it is in.
+priv struct Target { name: str, package: str, line: u32 }
+
+/// Whether it is what a boundary calls `name`: a definition, a namespace or all in it, or a package.
+priv fn Target.is_in(t: Target, name: str) -> bool { within(t.name, name) || t.package == name }
+
+priv fn Target.is_in_any(t: Target, names: Vec<str>) -> bool {
+    for name in names { if t.is_in(name) { return true } }
+    false
+}
+
+/// What an item uses by name: definitions of the workspace, and paths into `std` or an outside
+/// package, which are known by their first word.
+priv fn targets(p: bandage.project.Project, g: bandage.graph.Graph, n: bandage.graph.Node) -> Vec<Target> {
+    let out: Vec<Target> = []
+    for use in g.uses_of(n) {
+        if use.sure { out.push(Target { name: g.name_of(p.names, use.node), package: p.packages[g.nodes[use.node.to_u64()].pkg.to_u64()].name.clone(), line: use.line }) }
+    }
+    let file: view bandage.project.File = p.files[n.file.to_u64()]
+    file.parsed.each_chain(n.item.to_u64(), p.ids[file.batch.to_u64()], { chain, words =>
+        if !chain.leading() && words.len() > 1 && outside_package(p, g, n.pkg, words[0]) is .Some(package) {
+            out.push(Target { name: std.text.join([p.names.text_of(s).to_owned() for s in words], "."), package, line: chain.line() })
+        }
+    })
+    out
+}
+
+/// `std` or the outside package that names starting with `head` come from.
+priv fn outside_package(p: bandage.project.Project, g: bandage.graph.Graph, pkg: u32, head: u32) -> Option<str> {
+    if g.trie.find(0, head) is .Some(_) { return .None }
+    let text = p.names.text_of(head)
+    if text == "std" { .Some("std") } else { outside_dep(p, pkg, text) }
+}
+
+/// The package's dependency whose names start with `head`.
+pub fn outside_dep(p: bandage.project.Project, pkg: u32, head: view str) -> Option<str> {
+    for d in p.packages[pkg.to_u64()].manifest.deps {
+        let name = d.name.replace("-", "_")
+        if name == head || (name.starts_with(head) && name.byte(head.len()) == '.') { return .Some(d.name.clone()) }
+    }
+    .None
+}
+
+/// The rule a use breaks and the namespace it should have kept out of.
+priv fn broken(config: bandage.config.Config, from: Target, target: Target) -> Option<(str, str)> {
+    if layer_of(config, from.name) is .Some(mine) && layer_of(config, target.name) is .Some(theirs) && theirs < mine {
+        let upper = config.layers[theirs].clone()
+        return .Some(("`${config.layers[mine]}` is a layer below `$upper`", upper))
+    }
+    for b in config.boundaries {
+        let found = if b.to == "" { b.kept_out(from, target) } else { b.kept_in(from, target) }
+        if found is .Some((rule, limit)) { return .Some((if b.reason == "" { rule } else { "$rule (${b.reason})" }, limit)) }
+    }
+    .None
+}
+
+/// Breaks what `from` may use.
+priv fn bandage.config.Boundary.kept_out(b: bandage.config.Boundary, from: Target, target: Target) -> Option<(str, str)> {
+    if !within(from.name, b.from) || within(target.name, b.from) { return .None }
+    for d in b.deny { if target.is_in(d) { return .Some(("`${b.from}` must not use `$d`", d.clone())) } }
+    let .Some(allow) = b.allow else { return .None }
+    if target.is_in_any(allow) { return .None }
+    .Some(("`${b.from}` may use only ${if allow.len() == 0 { "itself" } else { std.text.join(allow, ", ") }}", target.name.clone()))
+}
+
+/// Breaks who may use `to`.
+priv fn bandage.config.Boundary.kept_in(b: bandage.config.Boundary, from: Target, target: Target) -> Option<(str, str)> {
+    if !target.is_in(b.to) || from.is_in(b.to) || within_any(from.name, b.only_from) { return .None }
+    .Some(("only ${std.text.join(b.only_from, ", ")} may use `${b.to}`", b.to.clone()))
+}
+
+priv fn within_any(name: str, spaces: Vec<str>) -> bool {
+    for s in spaces { if within(name, s) { return true } }
+    false
+}
+
+/// The innermost layer holding `name`.
+priv fn layer_of(config: bandage.config.Config, name: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let len: u64 = 0
+    for i in 0..config.layers.len() {
+        if within(name, config.layers[i]) && config.layers[i].len() > len { best = .Some(i); len = config.layers[i].len() }
+    }
+    best
+}

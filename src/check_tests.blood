@@ -1,0 +1,283 @@
+/// Every rule on small whole projects: one case that must be found, and near misses that must not.
+namespace bandage.check
+
+/// `run` on inline texts, one task after another.
+priv fn check(files: Vec<(str, str)>, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Report fails { bandage.project.Bad } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files.clone()) } {
+        run(bandage.project.build(bandage.source.of(files), config, groups)?)
+    }
+}
+
+/// The ids found in `files`, one to a line.
+fn found(files: Vec<(str, str)>, groups: Vec<bandage.rules.Group>) -> str {
+    try {
+        let config = match bandage.source.of(files).config {
+            .Some(text) => bandage.config.parse(text)?
+            .None => bandage.config.Config.new()
+        }
+        let report = check(files, config, groups)?
+        std.text.join([f.id() for f in report.findings], "\n")
+    } catch {
+        bandage.project.Bad { message } => "project: $message"
+        bandage.config.Bad { message } => "config: $message"
+    }
+}
+
+const APP: str = "Package { name: \"app\", entry: \"app.main\" }"
+
+/// A program of one file, with `main` calling whatever `uses` says.
+fn app(uses: str, rest: str) -> Vec<(str, str)> {
+    [("package.blood", APP), ("main.blood", "namespace app\npub fn main() {\n$uses\n}\n$rest\n")]
+}
+
+/// `app` depends on `lib` as its manifest says.
+fn pair(app_manifest: str, main: str, lib: str) -> Vec<(str, str)> {
+    [
+        ("workspace.blood", "Workspace { members: [\"app\", \"lib\"] }")
+        ("app/package.blood", app_manifest.clone())
+        ("app/main.blood", main.clone())
+        ("lib/package.blood", "Package { name: \"lib\" }")
+        ("lib/lib.blood", lib.clone())
+    ]
+}
+
+const APP_WITH_LIB: str = "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"lib\" }] }"
+
+fn want(label: str, got: str, expected: str) needs { std.test.Asserts } { std.test.assert_eq_str(label, got, expected) }
+
+test "a public bench is a root" {
+    want("bench", found(app("", "pub fn bench_a() {}\npriv fn bench_b() {}"), [.Dead]), "unused-function:main.blood:app.bench_b")
+}
+
+test "an unused function is found, and one used through a chain, a method, a hole or an attribute is not" {
+    want("dead", found(app("live()", "fn live() {}\nfn dead() {}"), [.Dead]), "unused-function:main.blood:app.dead")
+    want("dead pair", found(app("", "fn a() { b() }\nfn b() { a() }"), [.Dead]), "unused-function:main.blood:app.a\nunused-function:main.blood:app.b")
+    want("chain", found(app("a()", "fn a() { b() }\nfn b() {}"), [.Dead]), "")
+    want("method", found(app("let t = T { x: 1 }\nt.go()", "struct T { x: u32 }\nfn T.go(t: T) { let _ = t.x }"), [.Dead]), "")
+    want("hole", found(app("say(\"$${word()}\")", "fn word() -> str { \"\" }\nfn say(s: str) { let _ = s }"), [.Dead]), "")
+    want("export", found(app("", "@export(\"on_load\") fn on_load() {}"), [.Dead]), "")
+}
+
+test "what follows a local may be a method, even if the whole is the name of a function" {
+    let files = app("let other = Boxed {}\nother.run()", "struct Boxed {}")
+    files.push(("methods.blood", "namespace app\nfn Boxed.run(x: Boxed) { called() }\nfn called() {}"))
+    files.push(("other.blood", "namespace other\npub fn run() {}"))
+    want("both", found(files, [.Dead]), "")
+}
+
+test "unused types, consts and services are found under their own rules" {
+    want("type", found(app("", "struct Old { x: u32 }\nfn Old.go(o: Old) { let _ = o.x }"), [.Dead]), "unused-type:main.blood:app.Old")
+    want("const", found(app("let _ = NEW", "const OLD: u32 = 1\nconst NEW: u32 = 2"), [.Dead]), "unused-const:main.blood:app.OLD")
+    want("service", found(app("", "service Clock { fn now() -> u64 }"), [.Dead]), "unused-service:main.blood:app.Clock")
+}
+
+test "a file with nothing live in it is one finding" {
+    let files = app("", "")
+    files.push(("old.blood", "namespace app.old\nfn a() {}\nfn b() {}"))
+    want("file", found(files, [.Dead]), "unused-file:old.blood:old.blood")
+}
+
+test "with its own rule off, a file with nothing live in it has a finding for each definition" {
+    let files = app("", "")
+    files.push(("old.blood", "namespace app.old\nfn a() {}\nfn b() {}"))
+    files.push(("bandage.toml", "[rules]\nunused-file = \"off\""))
+    want("each", found(files, [.Dead]), "unused-function:old.blood:app.old.a\nunused-function:old.blood:app.old.b")
+}
+
+test "only tests reaching a definition is its own finding, and helpers in test files are fine" {
+    let files = app("", "fn helper() {}")
+    files.push(("main_tests.blood", "namespace app\nfn setup() {}\ntest \"t\" { setup(); helper() }"))
+    want("test only", found(files, [.Dead]), "test-only-definition:main.blood:app.helper")
+}
+
+test "variants and fields nobody names are found, and a derive that reads them keeps them" {
+    want("variant", found(app("let _ = Mode.On", "enum Mode { On, Off }"), [.Dead]), "unused-variant:main.blood:app.Mode.Off")
+    want("matched", found(app("match Mode.On { .On => {}, .Off => {} }", "enum Mode { On, Off }"), [.Dead]), "")
+    want("field", found(app("let r = Row { a: 1, b: 2 }\nlet _ = r.a", "struct Row { a: u32, b: u32 }"), [.Dead]), "unused-field:main.blood:app.Row.b")
+    want("word in a hole", found(app("let r = Row { a: 1, b: 2 }\nlet _ = \"$${if r.a > 1 { \"b\" } else { \"\" }}\"", "struct Row { a: u32, b: u32 }"), [.Dead]), "unused-field:main.blood:app.Row.b")
+    want("shown", found(app("let r = Row { a: 1, b: 2 }\nlet _ = r.a", "@derive(Show) struct Row { a: u32, b: u32 }"), [.Dead]), "")
+    want("bound", found(app("let Row { a, b } = Row { a: 1, b: 2 }\nlet _ = a + b", "struct Row { a: u32, b: u32 }"), [.Dead]), "")
+}
+
+test "a public item no other package uses is an unused export, unless the package is public" {
+    let lib = "namespace lib\npub fn used() {}\npub fn spare() {}\npriv fn dead() {}"
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", lib)
+    want("export", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead\nunused-export:lib/lib.blood:lib.spare")
+    files.push(("bandage.toml", "public_packages = [\"lib\"]"))
+    want("public", found(files, [.Dead]), "unused-function:lib/lib.blood:lib.dead")
+}
+
+test "dependencies are checked against what the code uses" {
+    let lib = "namespace lib\npub fn used() {}"
+    let unused = found(pair(APP_WITH_LIB, "namespace app\npub fn main() {}", lib), [.Dead])
+    want("unused", unused, "unused-dependency:app/package.blood:lib")
+    let bare = "Package { name: \"app\", entry: \"app.main\" }"
+    want("unlisted", found(pair(bare, "namespace app\npub fn main() { lib.used() }", lib), [.Dead]), "unlisted-dependency:app/package.blood:lib")
+    let tested = pair(APP_WITH_LIB, "namespace app\npub fn main() {}", lib)
+    tested.push(("app/main_tests.blood", "namespace app\ntest \"t\" { lib.used() }"))
+    want("test only", found(tested, [.Dead]), "test-only-dependency:app/package.blood:lib")
+    tested[1] = ("app/package.blood", "Package { name: \"app\", entry: \"app.main\", test_deps: [Dep { name: \"lib\" }] }")
+    want("listed for tests", found(tested, [.Dead]), "")
+    let outside = "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"toml\", source: .Blood }] }"
+    want("outside", found([("package.blood", outside.clone()), ("main.blood", "namespace app\npub fn main() {}")], [.Dead]), "unused-dependency:package.blood:toml")
+    want("outside, used", found([("package.blood", outside), ("main.blood", "namespace app\npub fn main() { let _ = toml.parse(\"\") }")], [.Dead]), "")
+}
+
+test "a package is used when its methods on types of others are called" {
+    let call = "namespace app\npub fn main() { let x: i32 = 1; let _ = x.twice() }"
+    let unused = "unused-dependency:app/package.blood:lib"
+    want("method", found(pair(APP_WITH_LIB, call, "namespace lib\npub fn std.i32.twice(n: i32) -> i32 { n + n }"), [.Dead]), "")
+    want("another method", found(pair(APP_WITH_LIB, call, "namespace lib\npub fn std.i32.thrice(n: i32) -> i32 { n + n + n }"), [.Dead]).split("\n")[0], unused)
+    want("private method", found(pair(APP_WITH_LIB, call, "namespace lib\npriv fn std.i32.twice(n: i32) -> i32 { n + n }"), [.Dead]).split("\n")[0], unused)
+    let twice = "namespace lib\npub trait Twice { fn twice(x: Self) -> i32; }\n"
+    want("impl", found(pair(APP_WITH_LIB, call, "${twice}impl Twice for i32 { fn twice(x: i32) -> i32 { x + x } }"), [.Dead]), "")
+    want("trait's own", found(pair(APP_WITH_LIB, call, "namespace lib\npub trait Twice { fn twice(x: Self) -> i32 { 2 } }\nimpl Twice for i32 {}"), [.Dead]), "")
+    want("for its own type", found(pair(APP_WITH_LIB, call, "${twice}pub struct T {}\nimpl Twice for T { fn twice(x: T) -> i32 { 2 } }"), [.Dead]).split("\n")[0], unused)
+}
+
+test "nothing is said of dependencies when a file on either side did not parse" {
+    want("user", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used( }", "namespace lib\npub fn used() {}"), [.Dead]), "parse-error:app/main.blood:app/main.blood")
+    want("used", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }", "namespace lib\npub fn used( {}"), [.Dead]), "parse-error:lib/lib.blood:lib/lib.blood")
+}
+
+test "packages and namespaces in a loop are found, and a namespace may use its own children" {
+    let lib = "namespace lib\npub fn used() { app.back() }"
+    want("packages", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.used() }\npub fn back() {}", lib), [.Architecture]), "package-cycle:app + lib")
+    let files = app("app.a.go()", "")
+    files.push(("a.blood", "namespace app.a\npub fn go() { app.b.go() }"))
+    files.push(("b.blood", "namespace app.b\npub fn go() {}\npub fn back() { app.a.go() }"))
+    want("namespaces", found(files, [.Architecture]), "namespace-cycle:app.a + app.b")
+    files[3] = ("b.blood", "namespace app.b\npub fn go() { app.shared() }")
+    files.push(("s.blood", "namespace app\npub fn shared() {}"))
+    want("parent and child", found(files, [.Architecture]), "")
+}
+
+test "a boundary may name a package whose namespaces are called otherwise" {
+    let files = pair("Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"helpers\" }] }", "namespace app\npub fn main() { library.run() }", "namespace library\npub fn run() { library.in.go() }\npub fn library.in.go() {}")
+    files[3] = ("lib/package.blood", "Package { name: \"helpers\" }")
+    let broken = "boundary-violation:app/main.blood:app.main -> helpers"
+    for (rule, wanted) in [("from = \"app\"\ndeny = [\"helpers\"]", broken.clone()), ("from = \"app\"\nallow = [\"helpers\"]", ""), ("to = \"helpers\"\nonly_from = [\"library\"]", broken), ("to = \"helpers\"\nonly_from = [\"app\"]", "")] {
+        let config = bandage.config.parse("[[boundary]]\n$rule")?
+        let report = check(files, config, [.Architecture])?
+        want(rule, std.text.join([f.id() for f in report.findings], "\n"), wanted)
+        assert report.notes.len() == 0
+    }
+}
+
+test "layers and boundaries are kept, and internal namespaces stay private" {
+    let files = app("app.view.draw()", "")
+    files.push(("view.blood", "namespace app.view\npub fn draw() { app.store.load() }"))
+    files.push(("store.blood", "namespace app.store\npub fn load() {}\npub fn redraw() { app.view.draw() }"))
+    files.push(("bandage.toml", "layers = [\"app.view\", \"app.store\"]\n[rules]\nnamespace-cycle = \"off\""))
+    want("layers", found(files, [.Architecture]), "boundary-violation:store.blood:app.store.redraw -> app.view")
+    files[4] = ("bandage.toml", "[rules]\nnamespace-cycle = \"off\"\n[[boundary]]\nfrom = \"app.view\"\ndeny = [\"app.store\"]")
+    want("deny", found(files, [.Architecture]), "boundary-violation:view.blood:app.view.draw -> app.store")
+    files[4] = ("bandage.toml", "[rules]\nnamespace-cycle = \"off\"\n[[boundary]]\nfrom = \"app.view\"\nallow = [\"app.store\"]")
+    want("allow", found(files, [.Architecture]), "")
+    let lib = "namespace lib.internal\npub fn raw() {}"
+    want("internal", found(pair(APP_WITH_LIB, "namespace app\npub fn main() { lib.internal.raw() }", lib), [.Architecture]), "internal-use:app/main.blood:app.main -> lib.internal.raw")
+}
+
+test "a file that cannot be read is reported and keeps what it names alive" {
+    let files = app("", "fn kept() {}")
+    files.push(("broken.blood", "namespace app.broken\nfn x() { kept( }"))
+    want("fault", found(files, [.Dead]), "parse-error:broken.blood:broken.blood")
+}
+
+test "ignored files report nothing and still count as users" {
+    let files = app("", "fn kept() {}")
+    files.push(("gen/a.blood", "namespace app.gen\nfn spare() {}\n@export(\"x\") fn x() { app.kept() }"))
+    files.push(("bandage.toml", "ignore = [\"gen/**\"]"))
+    want("ignored", found(files, [.Dead]), "")
+}
+
+test "an ignored manifest reports nothing" {
+    let files = pair(APP_WITH_LIB, "namespace app\npub fn main() {}", "namespace lib\npub fn used() {}")
+    files.push(("bandage.toml", "ignore = [\"app/package.blood\"]"))
+    want("ignored", found(files, [.Dead]), "")
+}
+
+test "a generated file reports nothing and still counts as a user" {
+    let files = app("", "fn kept() {}")
+    files.push(("api.blood", "// @generated by a tool; DO NOT EDIT\nnamespace app.api\nfn spare() { app.kept() }"))
+    want("generated", found(files, [.Dead]), "")
+}
+
+test "a protected namespace is open only to those it names" {
+    let files = app("app.view.draw()", "")
+    files.push(("view.blood", "namespace app.view\npub fn draw() { app.store.load(); let _ = sqlite.open() }"))
+    files.push(("store.blood", "namespace app.store\npub fn load() { let _ = sqlite.open() }"))
+    files[0] = ("package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [Dep { name: \"sqlite\", source: .Blood }] }")
+    files.push(("bandage.toml", "[[boundary]]\nto = \"sqlite\"\nonly_from = [\"app.store\"]"))
+    want("protected", found(files, [.Architecture]), "boundary-violation:view.blood:app.view.draw -> sqlite")
+}
+
+test "a setting that names nothing is pointed out" {
+    let files = app("", "")
+    let config = bandage.config.parse("layers = [\"app\", \"ap.typo\"]\npublic_packages = [\"nope\"]\nignore = [\"gen/**\"]\nignore_dependencies = [\"gone\"]")?
+    let report = check(files, config, [.Architecture])?
+    want("notes", std.text.join(report.notes, "\n"), "public_packages: no package is called `nope`\nlayers: nothing is in namespace `ap.typo`\nignore: `gen/**` matches no file\nignore_dependencies: no package depends on `gone`")
+}
+
+test "a boundary can guard one item, and names in it that are nothing are pointed out" {
+    let files = app("app.store.load()\nstd.sys.Process.exit(1)", "")
+    files.push(("store.blood", "namespace app.store\npub fn load() { raw() }\npub fn raw() {}\npub fn spare() { std.sys.Process.exit(2) }"))
+    files.push(("bandage.toml", "[[boundary]]\nto = \"std.sys.Process.exit\"\nonly_from = [\"app.store\"]\n[[boundary]]\nto = \"app.store.load\"\nonly_from = [\"app.store\"]"))
+    want("items", found(files, [.Architecture]), "boundary-violation:main.blood:app.main -> app.store.load\nboundary-violation:main.blood:app.main -> std.sys.Process.exit")
+    let config = bandage.config.parse("[[boundary]]\nto = \"app.stor\"\nonly_from = [\"app.main\", \"app.store\"]\n[[boundary]]\nfrom = \"app.store\"\nallow = [\"std.nope\", \"app.store.load\", \"sqlite\"]")?
+    want("typos", std.text.join(check(files, config, [.Architecture])?.notes, "\n"), "boundary: nothing is in namespace `app.main`\nboundary: nothing is called `app.stor`\nboundary: nothing is called `sqlite`")
+}
+
+test "a report on every rule can give only the number of complex functions, unless they are errors" {
+    let files = app("if a() { if a() { if a() {} } }", "fn a() -> bool { true }")
+    for (setting, left) in [("", 0u64), ("[rules]\nhigh-complexity = \"error\"\n", 1u64)] {
+        let report = check(files, bandage.config.parse("$setting[complexity]\nmax = 2")?, [.Complexity])?
+        assert report.findings.len() == 1
+        report.count_complex()
+        assert report.findings.len() == left && report.complex is .Some(n) && n.to_u64() == 1 - left
+    }
+}
+
+test "suppressions cover the next definition, docs and attributes included, and a blank line ends them" {
+    let one = "// bandage-ignore-next-line unused-function -- soon\nfn dead() {}"
+    want("next", found(app("", one), [.Dead]), "")
+    let far = "// bandage-ignore-next-line unused-function -- soon\n/// Docs.\n@inline\nfn dead() {}"
+    want("past docs", found(app("", far), [.Dead]), "")
+    let gap = "// bandage-ignore-next-line unused-function -- soon\n\nfn dead() {}"
+    want("gap", found(app("", gap), [.Dead]), "unused-function:main.blood:app.dead\nstale-suppression:main.blood:unused-function")
+    let file = "// bandage-ignore-file unused-function, unused-const -- generated\nfn dead() {}\nconst OLD: u32 = 1"
+    want("file", found(app("", file), [.Dead]), "")
+    let all = "// bandage-ignore-next-line\nfn dead() {}"
+    want("every rule", found(app("", all), [.Dead]), "")
+}
+
+test "a suppression is stale only when its rule ran and found nothing" {
+    let spare = "// bandage-ignore-next-line high-complexity -- was long\nfn live() {}"
+    want("ran", found(app("live()", spare), [.Complexity]), "stale-suppression:main.blood:high-complexity")
+    want("did not run", found(app("live()", spare), [.Dead]), "")
+    want("unknown", found(app("live()", "// bandage-ignore-next-line unused-fn -- x\nfn live() {}"), [.Dead]), "stale-suppression:main.blood:unused-fn")
+    want("misspelt", found(app("live()", "// bandage-ignore-line -- x\nfn live() {}"), [.Dead]), "stale-suppression:main.blood:bandage-ignore-line")
+}
+
+test "a suppression needs a reason when the rule is on" {
+    let files = app("", "// bandage-ignore-next-line unused-function\nfn dead() {}")
+    files.push(("bandage.toml", "[rules]\nmissing-suppression-reason = \"warn\""))
+    want("reason", found(files, [.Dead]), "missing-suppression-reason:main.blood:line 5")
+}
+
+const BODY: str = "let a = x + 1\nlet b = a * 2\nlet c = b - x\nlet d = c / 3 + a\nlet e = d * b + c - a\nlet f = e + d * c - b\nlet g = f * e - d + c\nif g > f { return a + b + c }\nlet h = g + f\nlet i = h * g - f + e\n"
+
+fn copy(name: str) -> str { "fn $name(x: u32) -> u32 {\n${BODY}i + h\n}\n" }
+
+test "suppressing one of three copies leaves two, and two of three leaves none" {
+    let hush = "// bandage-ignore-next-line code-duplication -- on purpose\n"
+    let config = bandage.config.Config.new()
+    let three = check(app("", "${copy("one")}${copy("two")}${copy("three")}"), config, [.Duplication])?
+    assert three.findings.len() == 1 && three.findings[0].related.len() == 3
+    let start = "x: u32) -> u32 {\n"
+    let two = check(app("", "${copy("one").replace(start, "$start$hush")}${copy("two")}${copy("three")}"), config, [.Duplication])?
+    assert two.findings.len() == 1 && two.findings[0].weight == 2
+    want("message", two.findings[0].text().split(" in ")[1], "2 places")
+    let none = check(app("", "${copy("one").replace(start, "$start$hush")}${copy("two").replace(start, "$start$hush")}${copy("three")}"), config, [.Duplication])?
+    assert none.findings.len() == 0 && none.suppressed == 1
+}

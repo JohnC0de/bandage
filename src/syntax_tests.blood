@@ -1,0 +1,126 @@
+namespace bandage.syntax_tests
+
+/// One line per item: kind, name, members and references.
+fn shape(src: str) -> str {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    parsed.pack()
+    let same = [i.to_u32() for i in 0..names.len()]
+    let out = std.text.Builder.new()
+    for k in 0..parsed.items.len() {
+        let item = parsed.items[k]
+        out.push_str("${item.kind.noun()} ${words(names, parsed.path(item))}")
+        if parsed.members_of(item).len() > 0 {
+            let members: Vec<u32> = []
+            for m in parsed.members_of(item) { members.push(m.name) }
+            out.push_str(" {${words(names, members.view_of())}}")
+        }
+        if item.kind is .Impl { out.push_str(" for ${words(names, parsed.subject(item))}") }
+        let sep = ": "
+        parsed.each_chain(k, same, { chain, own =>
+            out.push_str("${sep}${if chain.leading() { "." } else { "" }}${words(names, own)}")
+            sep = " "
+        })
+        out.push_str("\n")
+    }
+    if parsed.fault is .Some(f) { out.push_str("fault ${f.line}: ${f.message}\n") }
+    out.finish()
+}
+
+fn words(names: bandage.lex.Names, syms: [u32]) -> str {
+    let out: Vec<str> = []
+    for s in syms { out.push(names.text_of(s).to_owned()) }
+    std.text.join(out, ".")
+}
+
+test "functions keep dotted paths and skip labels" {
+    std.test.assert_eq_str("shape", shape("namespace a\npub fn Line.total(l: Line) -> u32 { l.qty * a.rate(x: 1).cents }\n"),
+        "function Line.total: Line u32 l.qty a.rate .cents\n")
+}
+
+test "a struct has fields and an enum has variants" {
+    std.test.assert_eq_str("shape", shape("@derive(Copy, std.json.Encode)\nstruct P { pub x: u32, at: Vec<a.Q> }\nenum E { A, B(u32), C { n: u8 }\n D = 4 }\n"),
+        "struct P {x.at}: derive Copy std.json.Encode u32 Vec a.Q\nenum E {A.B.C.D}: u32 u8\n")
+}
+
+test "an impl names its subject" {
+    std.test.assert_eq_str("shape", shape("impl<T: Show> std.fmt.Show for Tree<T> { fn show(t: Tree<T>) -> str { t.text() } }\n"),
+        "impl  {show} for Tree: impl Show std.fmt.Show Tree T str t.text\n")
+}
+
+test "declarations without a body end where the next begins" {
+    let src = "const A: u32 = b.c(\n  1)\ntype M = Map<str, u32>\nextern fn puts(s: Ptr<u8>) -> i32 = \"puts\"\nfn f() -> u8 = @intrinsic(\"f\")\ntrait T { fn go(x: Self) -> u8\n fn stop(x: Self) }\nfn last() {}\n"
+    std.test.assert_eq_str("shape", shape(src),
+        "const A: u32 b.c\ntype M: type Map str u32\nfunction puts: extern Ptr u8 i32\nfunction f: u8 intrinsic\ntrait T {go.stop}: trait Self u8\nfunction last\n")
+}
+
+test "a variant after a keyword stands alone" {
+    std.test.assert_eq_str("shape", shape("fn f() -> O { if x is .A { return .None }\n g()\n   .h() }"), "function f: O x is.A .None g .h\n")
+}
+
+test "a clause's braces are not a body" {
+    std.test.assert_eq_str("shape", shape("fn f()\n    needs { std.sys.Fs }\n    fails { E }\n{ g() }\n"), "function f: needs std.sys.Fs fails E g\n")
+}
+
+test "holes hold references" {
+    std.test.assert_eq_str("shape", shape(r##"fn f() { p("a ${m.n(1)} b") }"##), "function f: p m.n\n")
+}
+
+test "a stray token is a fault and reading goes on" {
+    std.test.assert_eq_str("shape", shape("fn a() {}\n???\nfn b() {}\n"), "function a\nfunction b\nfault 2: expected a declaration\n")
+}
+
+test "raw identifiers are names" {
+    std.test.assert_eq_str("shape", shape("fn r#match() {}\nfn main() { r#match(); r#fn() }\nstruct R { r#type: u8 }\n"),
+        "function match\nfunction main: match fn\nstruct R {type}: u8\n")
+}
+
+test "spaces do not break a path" {
+    std.test.assert_eq_str("shape", shape("fn f() { app .foo(); fail .Bad }"), "function f: app.foo fail.Bad\n")
+}
+
+fn field_reads(src: str) -> str {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex(src, mut names)
+    words(names, bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true)).field_reads.view_of())
+}
+
+test "patterns and shorthand read fields, building does not" {
+    assert field_reads("fn f(r: R) { let R { a, b: x } = r; match r { R { c: 1 } => 2, .V { d } => 3 }; if r is R { e: y } { } }") == "a.b.c.d.e"
+    assert field_reads("fn f() -> R { g(R { a: 1, b: 2 }); R { a: 1 } }") == ""
+    assert field_reads(r##"fn f(r: R) { p("${match r { R { v: x } => x }}") }"##) == "v"
+}
+
+test "every prefix of a file parses without a trap" {
+    let src = "namespace a\n@derive(Copy)\npub struct S<T> { x: u8 }\nenum E { A(u8), B = 1 }\nimpl T for S { fn g() {} }\ntest \"n\" { f(S { x: 1 }) }\nextern fn p() = \"p\"\nfn i() = @intrinsic(\"q\")\nprop \"m\" {}\n"
+    let bytes: [u8] = src
+    for n in 0..bytes.len() {
+        let part: view str = src[0..n]
+        let tail: view str = src[n..bytes.len()]
+        assert shape(part).len() < 1000 && shape(tail).len() < 1000
+    }
+}
+
+test "contextual words are names and generics have defaults" {
+    std.test.assert_eq_str("shape", shape("fn in() {}\nfn f() { in(); where.foo() }\nstruct B<T = Map<u8, u8>> { v: T }\nenum K { pub, b }\n"),
+        "function in\nfunction f: in where.foo\nstruct B {v}: T Map u8\nenum K {pub.b}\n")
+}
+
+test "braces in a contract are not the body" {
+    std.test.assert_eq_str("shape", shape("fn w(x: u32) -> u32 requires if x > 0 { true } else { false } { g(x) }\nimpl T for S {\n fn a(x: u8)\n requires x > 0\n && x < 9 { h() }\n}\n"),
+        "function w: u32 requires x true false g\nimpl  {a} for S: impl T S u8 requires x h\n")
+}
+
+test "field reads across lines and through generics" {
+    assert field_reads("fn f(r: Row) { match r {\n Row { a: x, .. }\n if x > 0 => x\n Row { b: y }\n => y\n } }") == "a.b"
+    assert field_reads("fn f() { let p = Pair<u32, Vec<str>> { a: 1, b: 2 }\n if c { x } else { y } }\nenum E { a, b }") == ""
+}
+
+test "derives may be split by lines" {
+    let names = bandage.lex.Names.new()
+    let lexed = bandage.lex.lex("@derive(\n Show\n std.Copy\n my.Eq\n)\nstruct P { x: u8 }", mut names)
+    let parsed = bandage.syntax.parse(lexed, names, mut bandage.syntax.Said.new(true))
+    let d = parsed.derives(parsed.items[0]).to_vec()
+    assert d.len() == 3 && d[0] == bandage.lex.D_SHOW && d[1] == bandage.lex.D_COPY && d[2] == bandage.syntax.FOREIGN
+}

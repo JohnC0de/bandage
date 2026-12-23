@@ -1,0 +1,106 @@
+/// Which files a project has, and how to read one. Nothing after this touches the disk by itself, so the
+/// audit can analyze an older version by swapping texts.
+namespace bandage.source
+
+/// Paths are relative to the root, use `/`, and are sorted.
+pub struct Source { pub paths: Vec<str>, pub config: Option<str> }
+
+/// Whether each path is there once and in its place. Searches would else miss files without a word.
+pub fn Source.is_sorted(s: Source) -> bool { for i in 1..s.paths.len() { if s.paths[i - 1] >= s.paths[i] { break false } } else { true } }
+
+/// A file that cannot be read has its fault, so the analysis knows it is incomplete.
+pub struct Text { pub text: str, pub fault: Option<str> }
+
+/// Files are read where they are needed and not all at once: together they would be the most of what is
+/// in memory.
+pub shareable service Files { fn read(path: str) -> Text; }
+
+pub const CONFIG: str = "bandage.toml"
+
+/// The nearest ancestor holding a `workspace.blood`, else the nearest holding a `package.blood`.
+pub fn find_root(start: str) -> Option<str> needs { std.sys.Fs } {
+    let package: Option<str> = .None
+    let dir = start.clone()
+    loop {
+        if exists(std.path.join(dir, "workspace.blood")) { return .Some(dir) }
+        if package is .None && exists(std.path.join(dir, "package.blood")) { package = .Some(dir.clone()) }
+        let up = try { std.path.parent(dir)? } catch { NotFound { .. } => { return package } }
+        if up == dir { return package }
+        dir = move up
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Lists every `.blood` file under `root`. Names starting with a dot and links are skipped.
+pub fn load(root: str, config: Option<str>) -> Source needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let paths: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    while dirs.len() > 0 {
+        let next: Vec<str> = []
+        for d in move std.tasks.par_map_dynamic(dirs.view_of(), 4, { dir => list(root, dir) }) {
+            if d.fault is .Some(e) { fail e.clone() }
+            let Listed { dirs: below, files, .. } = move d
+            next.append_move(move below)
+            paths.append_move(move files)
+        }
+        dirs = move next
+    }
+    paths.sort()
+    let text: Option<str> = match config {
+        .Some(path) => .Some(std.sys.Fs.read_text(path)?)
+        .None => {
+            let path = std.path.join(root, CONFIG)
+            if exists(path) { .Some(std.sys.Fs.read_text(path)?) } else { .None }
+        }
+    }
+    Source { paths, config: text }
+}
+
+priv struct Listed { dirs: Vec<str>, files: Vec<str>, fault: Option<std.sys.IoError> }
+
+/// The directories and the Blood files right below `dir`.
+priv fn list(root: str, dir: str) -> Listed needs { std.sys.Fs } {
+    let out = Listed { dirs: [], files: [], fault: .None }
+    let entries = try { std.sys.Fs.list(std.path.join(root, dir))? } catch { std.sys.IoError { kind, path } => { out.fault = .Some(std.sys.io(kind, path)); [] } }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let path = std.path.join(dir, entry.name)
+        match entry.kind {
+            .Dir => out.dirs.push(move path)
+            .File => { if path.ends_with(".blood") { out.files.push(move path) } }
+            .Symlink | .Other => {}
+        }
+    }
+    out
+}
+
+/// Whether `load` would have passed over `path`: some part of it starts with a dot.
+pub fn is_skipped(path: str) -> bool { path.starts_with(".") || path.contains("/.") }
+
+/// Reads files from the disk.
+pub layer OnDisk(move root: str): Files needs { std.sys.Fs } {
+    fn read(path: str) -> Text {
+        let full = std.path.join(root, path)
+        try {
+            try { Text { text: std.sys.Fs.read_text(full)?, fault: .None } } catch {
+                std.Malformed { .. } => Text { text: std.text.from_utf8_lossy(std.sys.Fs.read(full)?), fault: .Some("not UTF-8") }
+                _ => ?
+            }
+        } catch {
+            std.sys.IoError { .. } => Text { text: "", fault: .Some("could not read the file") }
+        }
+    }
+}
+
+/// Reads files as they are elsewhere, except those whose text is given here.
+pub layer Swapped(move texts: Map<str, str>): Files needs { Files } {
+    fn read(path: str) -> Text {
+        match texts.lookup(path) {
+            .Some(text) => Text { text, fault: .None }
+            .None => Files.read(path)
+        }
+    }
+}

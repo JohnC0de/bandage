@@ -1,0 +1,256 @@
+/// The rule table: the one place a rule's name, group, default severity and text are written.
+/// Config validation, `explain` and SARIF metadata all read it.
+namespace bandage.rules
+
+@derive(Copy, Eq, Ord)
+pub enum Severity { Off, Warn, Error }
+
+pub fn Severity.word(s: Severity) -> str {
+    match s {
+        .Off => "off"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+pub fn Severity.parse(s: str) -> Option<Severity> {
+    if s == "off" { .Some(.Off) } else if s == "warn" { .Some(.Warn) } else if s == "error" { .Some(.Error) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum Group { Dead, Architecture, Duplication, Complexity, Meta }
+
+pub fn Group.title(g: Group) -> str {
+    match g {
+        .Dead => "dead code"
+        .Architecture => "architecture"
+        .Duplication => "duplication"
+        .Complexity => "complexity"
+        .Meta => "bandage"
+    }
+}
+
+/// In the order of `TABLE`, which is also the order reports use.
+@derive(Copy, Eq, Ord)
+pub enum Rule {
+    UnusedFile, UnusedFunction, UnusedType, UnusedConst, UnusedService, UnusedExport, TestOnlyDefinition, UnusedVariant, UnusedField,
+    UnusedDependency, UnlistedDependency, TestOnlyDependency,
+    PackageCycle, NamespaceCycle, BoundaryViolation, InternalUse,
+    CodeDuplication,
+    HighComplexity,
+    ParseError, StaleSuppression, MissingReason,
+}
+
+pub struct Info {
+    pub rule: Rule
+    pub code: str
+    pub group: Group
+    pub default: Severity
+    pub finds: str
+    pub why: str
+    pub fix: str
+    /// Code the rule reports.
+    pub example: str
+    /// When a finding is not a problem, or not true.
+    pub problems: str
+}
+
+pub const COUNT: u64 = 21
+
+pub const TABLE: [Info; 21] = [
+    Info {
+        rule: .UnusedFile, code: "unused-file", group: .Dead, default: .Error
+        finds: "A file where no definition is reachable."
+        why: "The program, its public API and its exports never touch the file, so nothing would change without it."
+        fix: "Delete the file, or add an `entry` pattern to bandage.toml if something outside the workspace uses it."
+        example: "// main.blood never uses it\nnamespace app.old\npub fn run() { step() }\nfn step() {}"
+        problems: "Something outside the workspace, such as a script or a generator, reads the file by its path."
+    },
+    Info {
+        rule: .UnusedFunction, code: "unused-function", group: .Dead, default: .Error
+        finds: "A function or method nothing reaches."
+        why: "Unreachable code still has to be read, compiled and kept working."
+        fix: "Delete it."
+        example: "pub fn main() { live() }\nfn live() {}\nfn old() {}     // nothing calls it"
+        problems: "Code outside the workspace calls it and nothing here says so. Add an `entry` pattern to bandage.toml."
+    },
+    Info {
+        rule: .UnusedType, code: "unused-type", group: .Dead, default: .Error
+        finds: "A struct, enum, trait or type alias nothing reaches."
+        why: "No live code can hold a value of the type, so its methods and impls are dead as well."
+        fix: "Delete the type with its methods and impls."
+        example: "struct Old { x: u32 }     // no live code names it\nfn Old.go(o: Old) { let _ = o.x }"
+        problems: "Code generated outside the workspace names it. Add an `entry` pattern to bandage.toml."
+    },
+    Info {
+        rule: .UnusedConst, code: "unused-const", group: .Dead, default: .Error
+        finds: "A const nothing reaches."
+        why: "A stale constant misleads: it looks like a setting and changes nothing."
+        fix: "Delete it."
+        example: "const OLD_LIMIT: u32 = 10     // nothing reads it"
+        problems: "Code outside the workspace reads it. Add an `entry` pattern to bandage.toml."
+    },
+    Info {
+        rule: .UnusedService, code: "unused-service", group: .Dead, default: .Warn
+        finds: "A service, layer or bundle nothing reaches."
+        why: "No live `needs`, `provide` or bundle names it."
+        fix: "Delete it, or provide it where it was meant to be used."
+        example: "service Clock { fn now() -> u64 }     // no `needs` or `provide` names it"
+        problems: "The service is there for programs outside the workspace to provide."
+    },
+    Info {
+        rule: .UnusedExport, code: "unused-export", group: .Dead, default: .Warn
+        finds: "An item of a library's API that nothing in the workspace uses."
+        why: "The library has users here and none of them needs it. Someone outside the workspace may."
+        fix: "Delete it if the library is internal, or list the package in `public_packages`."
+        example: "// in the library `lib`; `app` uses only lib.parse\nnamespace lib\npub fn parse() {}\npub fn parse_old() {}"
+        problems: "The library has users outside the workspace, or only code the compiler generates uses the item."
+    },
+    Info {
+        rule: .TestOnlyDefinition, code: "test-only-definition", group: .Dead, default: .Warn
+        finds: "A definition outside test files that only tests reach."
+        why: "The tests keep passing for code the program does not run."
+        fix: "Move it into a test file, or delete it with its tests."
+        example: "fn helper() -> u32 { 1 }\ntest \"helper\" { assert helper() == 1 }     // its only user"
+        problems: "It is a test helper that belongs beside the code, or code whose first real user is still to come."
+    },
+    Info {
+        rule: .UnusedVariant, code: "unused-variant", group: .Dead, default: .Warn
+        finds: "A variant of a live enum that is never named."
+        why: "No code in the workspace builds or matches it by name."
+        fix: "Delete the variant."
+        example: "enum State { Open, Closed, Lost }     // nothing says `Lost`"
+        problems: "The value comes from outside by number or by name, such as from a file format."
+    },
+    Info {
+        rule: .UnusedField, code: "unused-field", group: .Dead, default: .Warn
+        finds: "A field of a live struct that is never read."
+        why: "Code goes on filling the field and nothing looks at it."
+        fix: "Delete the field and the code that fills it."
+        example: "struct Row { id: u32, note: str }     // `note` is set, never read"
+        problems: "The field is kept for what it holds, such as a lock or a handle. A name that starts with `_` says so."
+    },
+    Info {
+        rule: .UnusedDependency, code: "unused-dependency", group: .Dead, default: .Error
+        finds: "A `deps` or `test_deps` entry whose namespaces are never used."
+        why: "Every dependency costs trust, build time and lock churn."
+        fix: "Remove the `Dep`, or list it in `ignore_dependencies` if it is kept on purpose."
+        example: "// package.blood, when no file says `toml.`\ndeps: [Dep { name: \"toml\", source: .Blood }]"
+        problems: "The namespaces of an outside package do not start with its name."
+    },
+    Info {
+        rule: .UnlistedDependency, code: "unlisted-dependency", group: .Dead, default: .Error
+        finds: "A workspace package used with no `Dep` for it."
+        why: "`blood check` accepts it inside the workspace, but the manifest no longer tells the truth and the package cannot be published or moved."
+        fix: "Add a `Dep` to the package's manifest."
+        example: "// package.blood has no Dep for `lib`\nnamespace app\npub fn main() { lib.go() }"
+        problems: "None: the use is in the code, and the finding points at it."
+    },
+    Info {
+        rule: .TestOnlyDependency, code: "test-only-dependency", group: .Dead, default: .Warn
+        finds: "A `deps` entry that only test code uses."
+        why: "Everyone who depends on the package has to fetch and trust it for nothing."
+        fix: "Move the `Dep` to `test_deps`."
+        example: "// package.blood, when only tests.blood says `quick.`\ndeps: [Dep { name: \"quick\", source: .Blood }]"
+        problems: "A build tool outside the workspace needs it as a normal dependency."
+    },
+    Info {
+        rule: .PackageCycle, code: "package-cycle", group: .Architecture, default: .Error
+        finds: "Packages that use each other in a loop."
+        why: "None of them can be built, tested, published or understood alone."
+        fix: "Move the shared part into a package below both, or invert one use with a service."
+        example: "// a/a.blood\npub fn go() { b.help() }\n// b/b.blood\npub fn help() { a.go() }"
+        problems: "None: every step of the loop is listed with its line."
+    },
+    Info {
+        rule: .NamespaceCycle, code: "namespace-cycle", group: .Architecture, default: .Warn
+        finds: "Namespaces of one package that use each other in a loop."
+        why: "The namespaces are one unit in practice, whatever the file layout says."
+        fix: "Move the shared part into its own namespace, or merge the namespaces."
+        example: "// cart.blood\nlet off = shop.pricing.discount(sum)\n// pricing.blood\nif sum > shop.cart.FREE_SHIPPING { .. }"
+        problems: "The two namespaces are meant to be one unit and are split only to keep files short."
+    },
+    Info {
+        rule: .BoundaryViolation, code: "boundary-violation", group: .Architecture, default: .Error
+        finds: "A use that `layers` or a `[[boundary]]` in bandage.toml forbids."
+        why: "The project declared this layering on purpose."
+        fix: "Go through an allowed namespace, or change the boundary if the design has moved on."
+        example: "# bandage.toml\nlayers = [\"app.view\", \"app.store\"]\n// store.blood\napp.view.redraw()     // the layer above"
+        problems: "None: the config forbids the use. A boundary that is too wide can guard one item instead."
+    },
+    Info {
+        rule: .InternalUse, code: "internal-use", group: .Architecture, default: .Warn
+        finds: "A use of `<pkg>.internal` from another package."
+        why: "That namespace is for generated code and tooling, and may change without notice."
+        fix: "Use the package's public API, or ask for what is missing to be added to it."
+        example: "// in the package `app`\nlib.internal.reset()"
+        problems: "The two packages are always released together and share the helper on purpose."
+    },
+    Info {
+        rule: .CodeDuplication, code: "code-duplication", group: .Duplication, default: .Warn
+        finds: "A block of code repeated in two or more places."
+        why: "A fix made in one copy is easily missed in the others."
+        fix: "Extract a function and call it, or suppress with a reason if the copies should drift apart."
+        example: "// the same block in two functions\nlet sum: u32 = 0\nfor p in prices { sum = sum + p }\n.."
+        problems: "The copies only look alike today and will change for different reasons."
+    },
+    Info {
+        rule: .HighComplexity, code: "high-complexity", group: .Complexity, default: .Warn
+        finds: "A function whose cognitive complexity is over the limit (25)."
+        why: "Nested and tangled control flow is where readers lose track and bugs hide."
+        fix: "Return early, flatten nesting, or name an inner block as its own function."
+        example: "for a in rows {             // 1\n    if a.ok {               // 2, one level deep\n        if a.big { .. }     // 3, two levels deep\n    }\n}"
+        problems: "The number says how nested the control flow is, not how hard the problem is. A long parser can be clear."
+    },
+    Info {
+        rule: .ParseError, code: "parse-error", group: .Meta, default: .Error
+        finds: "A file bandage could not read."
+        why: "Its definitions are not analyzed, and every word in it counts as a use, so other findings may be missing."
+        fix: "Run `blood check`. If the compiler accepts the file, this is a bug in bandage."
+        example: "fn broken( {     // the bracket is never closed"
+        problems: "The compiler has syntax this version of bandage does not know."
+    },
+    Info {
+        rule: .StaleSuppression, code: "stale-suppression", group: .Meta, default: .Warn
+        finds: "A suppression comment that hides nothing or names an unknown rule."
+        why: "The problem it excused is gone, and the comment would hide the next one."
+        fix: "Delete the comment."
+        example: "// bandage-ignore-next-line unused-function -- called from C\nfn used() {}     // now used here as well"
+        problems: "A finding comes and goes with files that are generated only on some machines."
+    },
+    Info {
+        rule: .MissingReason, code: "missing-suppression-reason", group: .Meta, default: .Off
+        finds: "A suppression comment without `-- reason`."
+        why: "The next reader cannot tell whether it still applies."
+        fix: "Add ` -- ` and the reason."
+        example: "// bandage-ignore-next-line unused-function\nfn on_load() {}"
+        problems: "None: the comment has no ` -- `."
+    },
+]
+
+pub fn Rule.index(r: Rule) -> u64 {
+    // Lent as a slice: `TABLE[i]` on the const itself copies every row and its texts each time.
+    let rows: [Info] = TABLE
+    for i in 0..COUNT {
+        if rows[i].rule == r { return i }
+    }
+    0
+}
+
+pub fn Rule.info(r: Rule) -> Info {
+    let rows: [Info] = TABLE
+    rows[r.index()].clone()
+}
+
+pub fn Rule.code(r: Rule) -> str {
+    let rows: [Info] = TABLE
+    rows[r.index()].code.clone()
+}
+
+pub fn find(code: str) -> Option<Rule> {
+    let rows: [Info] = TABLE
+    for info in rows {
+        if info.code == code { return .Some(info.rule) }
+    }
+    .None
+}

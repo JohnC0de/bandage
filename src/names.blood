@@ -1,0 +1,74 @@
+/// The names of a whole project, put together from those each task numbered by itself.
+namespace bandage.names
+
+/// The names one task met and something still refers to, by share.
+pub struct Part { priv shares: Vec<Met>, priv count: u64 }
+
+/// Names of one share, one after the other in `text`, and the ids they were met under.
+priv struct Met { text: str, ends: Vec<u64>, ids: Vec<u32> }
+
+pub fn Part.empty() -> Part { Part { shares: [], count: 0 } }
+
+/// `used` says of each name whether anything still refers to it.
+pub fn Part.of(names: bandage.lex.Names, used: Vec<bool>, shares: u64) -> Part
+    requires used.len() == names.len() {
+    let out: Vec<Met> = [Met { text: "", ends: [], ids: [] } for _ in 0..shares]
+    for id in bandage.lex.SEEDS..used.len() {
+        if !used[id] { continue }
+        let name = names.text_of(id.to_u32())
+        let s = bandage.lex.share_of(name, shares)
+        std.text.push(mut out[s].text, name)
+        out[s].ends.push(out[s].text.len())
+        out[s].ids.push(id.to_u32())
+    }
+    Part { shares: out, count: used.len() }
+}
+
+/// Puts the names of all parts together, each share by a task of its own. Also answers, for each part, what
+/// the ids there are now.
+pub fn merge(parts: Vec<Part>, shares: u64) -> (bandage.lex.Names, Vec<Vec<u32>>) needs { std.tasks.Tasks }
+    requires are_split(parts, shares) {
+    let merged: Vec<Map<str, ()>> = []
+    let places: Vec<Vec<Vec<u32>>> = []
+    for (share, own) in move std.tasks.par_map_dynamic([s for s in 0..shares].view_of(), 1, { s => let names: Map<str, ()> = Map.new(); let own = gather(parts, s, mut names); (names, own) }) {
+        merged.push(move share)
+        places.push(move own)
+    }
+    let numbers = [i for i in 0..parts.len()]
+    (bandage.lex.Names.merged(move merged), std.tasks.par_map_dynamic(numbers.view_of(), 1, { i => new_ids(parts[i], places, i) }))
+}
+
+/// Adds the names of parts to those merged before, which keep their ids, and answers like `merge`.
+pub fn add(mut names: bandage.lex.Names, parts: Vec<Part>) -> Vec<Vec<u32>>
+    requires are_split(parts, names.shares.len()) {
+    let places = [gather(parts, s, mut names.shares[s]) for s in 0..names.shares.len()]
+    [new_ids(parts[i], places, i) for i in 0..parts.len()]
+}
+
+/// Whether each part has that many shares. What is in one too many would get no id.
+priv fn are_split(parts: Vec<Part>, shares: u64) -> bool { for p in parts { if p.shares.len() != shares { break false } } else { true } }
+
+/// Adds the names of one share, and answers for each part the places there of those it met.
+priv fn gather(parts: Vec<Part>, share: u64, mut names: Map<str, ()>) -> Vec<Vec<u32>> {
+    let places: Vec<Vec<u32>> = []
+    for part in parts {
+        let met: view Met = part.shares[share]
+        let own: Vec<u32> = Vec.with_capacity(met.ends.len())
+        let from: u64 = 0
+        for end in met.ends {
+            own.push(names.ensure_str(met.text[from..end], ()).to_u32())
+            from = end
+        }
+        places.push(move own)
+    }
+    places
+}
+
+priv fn new_ids(part: Part, places: Vec<Vec<Vec<u32>>>, at: u64) -> Vec<u32> {
+    let out = [i.to_u32() for i in 0..part.count]
+    for s in 0..places.len() {
+        let met: view Met = part.shares[s]
+        for k in 0..met.ids.len() { out[met.ids[k].to_u64()] = (bandage.lex.SEEDS + places[s][at][k].to_u64() * places.len() + s).to_u32() }
+    }
+    out
+}

@@ -1,0 +1,439 @@
+/// Repeated code. Windows of `min_tokens` tokens are hashed, the ones seen once are dropped, and
+/// what is left is compared token by token, so a hash collision cannot make a clone.
+namespace bandage.dupes
+
+@derive(Copy)
+pub struct Stats { pub lines: u64, pub duplicated: u64 }
+
+pub fn Stats.percent(s: Stats) -> f64 { if s.lines == 0 { 0.0 } else { s.duplicated.to_f64() * 100.0 / s.lines.to_f64() } }
+
+/// The tokens of one file from `token` on. They stand for the places from `start` on, and the places of
+/// all runs are numbered end to end.
+@derive(Copy)
+struct Run { start: u32, file: u32, token: u32, len: u32 }
+
+/// The code of every file worth comparing, without test blocks.
+struct Code {
+    files: view Vec<bandage.project.File>
+    ids: view Vec<Vec<u32>>
+    names: view bandage.lex.Names
+    runs: Vec<Run>
+    len: u32
+    lines: u64
+    /// The smallest clone.
+    window: u64
+    min_lines: u32
+}
+
+/// The same `len` tokens at every place.
+struct Group { len: u32, places: Vec<u32> }
+
+pub fn check(p: bandage.project.Project, mut sink: bandage.finding.Sink) -> Stats needs { std.tasks.Tasks } {
+    let c = read(p)
+    let groups = settle(c, search(c))
+    let copies: Vec<Copy> = []
+    for x in std.tasks.par_map_dynamic(groups.view_of(), 32, { d => describe(c, d) }) {
+        report(p, x, mut sink)
+        copies.append_copy(x.copies)
+    }
+    Stats { lines: c.lines, duplicated: count_lines(move copies) }
+}
+
+priv struct Clone { name: str, len: u32, copies: Vec<Copy> }
+
+/// Lines `first..=last` of a file.
+@derive(Copy)
+priv struct Copy { file: u32, first: u32, last: u32 }
+
+priv fn Copy.lines(c: Copy) -> u32 { c.last - c.first + 1 }
+
+/// How many lines are in some copy.
+priv fn count_lines(move copies: Vec<Copy>) -> u64 {
+    copies.sort_by({ a, b => a.file.cmp(b.file).then(a.first.cmp(b.first)) })
+    let count: u64 = 0
+    // The file of the copy before, and the first line after it and all before that.
+    let (file, next): (u32, u32) = (std.u32.MAX, 0)
+    for c in copies {
+        if c.file != file { file = c.file; next = 0 }
+        let from = std.num.max(next, c.first)
+        if c.last >= from { count += (c.last + 1 - from).to_u64(); next = c.last + 1 }
+    }
+    count
+}
+
+fn read(p: bandage.project.Project) -> Code {
+    let config: view bandage.config.Config = p.config
+    let window = config.min_tokens.to_u64()
+    let c = Code { files: p.files, ids: p.ids, names: p.names, runs: [], len: 0, lines: 0, window, min_lines: config.min_lines }
+    for f in 0..p.files.len() {
+        let file: view bandage.project.File = p.files[f]
+        if !file.is_compared(config) { continue }
+        c.lines += file.lines.to_u64()
+        let from: u32 = 0
+        for item in file.parsed.items {
+            if !(item.kind is .Test) || config.include_tests { continue }
+            c.add(f.to_u32(), from, item.from)
+            from = item.to
+        }
+        c.add(f.to_u32(), from, file.code.len().to_u32())
+    }
+    c
+}
+
+priv fn Code.add(mut c: Code, file: u32, from: u32, to: u32)
+    requires from <= to {
+    if to == from { return }
+    c.runs.push(Run { start: c.len, file, token: from, len: to - from })
+    c.len += to - from
+}
+
+priv fn Code.run_at(c: Code, place: u32) -> Run {
+    let lo: u64 = 0
+    let hi = c.runs.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if c.runs[mid].start <= place { lo = mid } else { hi = mid }
+    }
+    c.runs[lo]
+}
+
+/// The tokens of a run without the first `skip`.
+priv fn Code.tokens(c: Code, r: Run, skip: u32) -> bandage.symbols.Stretch {
+    let file: view bandage.project.File = c.files[r.file.to_u64()]
+    file.code.stretch(c.ids[file.batch.to_u64()], r.token + skip, r.len - skip)
+}
+
+/// The tokens from a place to the end of its run.
+fn Code.at(c: Code, place: u32) -> bandage.symbols.Stretch {
+    let r = c.run_at(place)
+    c.tokens(r, place - r.start)
+}
+
+priv const BASE: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// Spreads every token over all bits of a hash. In a rolling hash the last tokens reach only the low bits,
+/// and windows are told apart by the high ones.
+@overflow(wrap)
+priv fn mix(h: u64) -> u64 {
+    let x = (h ^ (h >> 32)) * BASE
+    x ^ (x >> 32)
+}
+
+/// Calls back with the hash of each window inside one of the runs and its place, and with the smallest hash
+/// of the seeds in it whenever that is another seed than for the window before.
+@inline
+@overflow(wrap)
+priv fn each_window(c: Code, part: (u64, u64), body: (u64, u32, Option<u64>) -> ()) {
+    let seeds = std.num.min(c.window / 2, SEEDS)
+    let seed = c.window + 1 - seeds
+    let (lead, seed_lead) = (power(c.window - 1), power(seed - 1))
+    let recent: [u64; 16] = [0; 16]
+    let run: Vec<u32> = []
+    for r in c.runs.view_of()[part.0..part.1] {
+        if r.len.to_u64() < c.window { continue }
+        c.tokens(r, 0).copy_to(mut run)
+        let (h, g): (u64, u64) = (0, 0)
+        // The smallest seed so far in the window, and the last token of it.
+        let low: (u64, u64) = (std.u64.MAX, 0)
+        let fresh = false
+        for i in 0..run.len() {
+            let word = run[i].to_u64() + 1
+            h = h * BASE + word
+            g = g * BASE + word
+            if i + 1 < seed { continue }
+            let mixed = g ^ (g >> 29)
+            g -= seed_lead * (run[i + 1 - seed].to_u64() + 1)
+            recent[i % SEEDS] = mixed
+            if mixed <= low.0 { low = (mixed, i); fresh = true }
+            else if low.1 + seeds <= i {
+                low = smallest(recent, i, seeds)
+                fresh = true
+            }
+            if i + 1 < c.window { continue }
+            body(mix(h), r.start + (i + 1 - c.window).to_u32(), if fresh { .Some(low.0) } else { .None })
+            fresh = false
+            h -= lead * (run[i + 1 - c.window].to_u64() + 1)
+        }
+    }
+}
+
+/// How many seeds a window has: runs of tokens a little shorter than itself. The `recent` ones are kept.
+priv const SEEDS: u64 = 16
+
+@overflow(wrap)
+priv fn power(n: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..n { out = out * BASE }
+    out
+}
+
+/// The smallest of the `count` hashes up to the one of token `i`, and the token of its last copy.
+priv fn smallest(recent: [u64; 16], i: u64, count: u64) -> (u64, u64) {
+    let best = (recent[i % SEEDS], i)
+    for back in 1..count {
+        let h = recent[(i - back) % SEEDS]
+        if h < best.0 { best = (h, i - back) }
+    }
+    best
+}
+
+/// Notes which seeds come up and which come up again, with two bits for each slot. Only the smallest seed
+/// of each window counts: equal windows have equal ones, and neighbours mostly share theirs, so the tasks
+/// seldom write to the table they share. A slot two seeds share by chance only lets both through to the
+/// comparison.
+@overflow(wrap)
+priv fn note(c: Code, part: (u64, u64), seen: [std.sync.Atomic<u64>]) {
+    let mask = seen.len() * 32 - 1
+    each_window(c, part, { _, _, fresh =>
+        if fresh is .Some(h) {
+            let word = (h & mask) >> 5
+            let once = 1u64 << ((h & 31) * 2)
+            let old = seen[word].load(.Relaxed)
+            if old & (once << 1) == 0 {
+                if old & once != 0 || seen[word].fetch_or(once, .Relaxed) & once != 0 { let _ = seen[word].fetch_or(once << 1, .Relaxed) }
+            }
+        }
+    })
+}
+
+/// The windows whose smallest seed came up again: the window's hash's upper half over the place, so that
+/// sorting brings equal windows together, in place order. They come split by the first bits of the hash.
+@overflow(wrap)
+priv fn repeated(c: Code, part: (u64, u64), seen: [std.sync.Atomic<u64>]) -> Vec<Vec<u64>> {
+    let mask = seen.len() * 32 - 1
+    let out: Vec<Vec<u64>> = [[] for _ in 0..SHARES]
+    let again = false
+    each_window(c, part, { h, place, fresh =>
+        if fresh is .Some(s) { again = seen[(s & mask) >> 5].load(.Relaxed) & (2u64 << ((s & 31) * 2)) != 0 }
+        if again { out[h >> 59].push(((h >> 32) << 32) | place.to_u64()) }
+    })
+    out
+}
+
+/// Every set of places sharing at least `window` tokens that no token before all of them extends, trimmed
+/// to complete code.
+fn search(c: Code) -> Vec<Group> needs { std.tasks.Tasks } {
+    let parts = c.parts()
+    // With fewer slots for each token, more windows that occur once are sorted for nothing.
+    let words: u64 = 1024
+    while words * 32 < c.len.to_u64() * 4 { words *= 2 }
+    let seen = Vec.zeroed_atomic_u64(words)
+    std.tasks.par_for(parts.view_of(), { part => note(c, part, seen.view_of()) })
+    let found = std.tasks.par_map_dynamic(parts.view_of(), 1, { part => repeated(c, part, seen.view_of()) })
+    // Equal windows have equal hashes, so each task can look for clones among the hashes that begin with
+    // its number. In that order what they find is as if one had sorted them all.
+    let out: Vec<Group> = []
+    for groups in std.tasks.par_map_dynamic([i for i in 0..SHARES].view_of(), 1, { i => compare_share(c, found, i) }) { out.append_cloned(groups) }
+    out
+}
+
+priv const SHARES: u64 = 32
+
+/// Ranges of runs with about as many tokens in each.
+priv fn Code.parts(c: Code) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..c.runs.len() {
+        let end = c.runs[i].start + c.runs[i].len
+        if end - c.runs[from].start >= PART || i + 1 == c.runs.len() { out.push((from, i + 1)); from = i + 1 }
+    }
+    out
+}
+
+/// Enough tokens to be worth a task. With less in each, a large project keeps every core at this, and the one
+/// task that builds the graph beside it takes twice as long.
+priv const PART: u32 = 700_000
+
+priv fn compare_share(c: Code, found: Vec<Vec<Vec<u64>>>, share: u64) -> Vec<Group> {
+    let mine: Vec<u64> = []
+    for part in found { mine.append_copy(part[share]) }
+    mine.sort_u64()
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    while i < mine.len() {
+        let j = i + 1
+        while j < mine.len() && mine[j] >> 32 == mine[i] >> 32 { j += 1 }
+        if j - i > 1 { bucket(c, mine.view_of()[i..j], mut out) }
+        i = j
+    }
+    out
+}
+
+priv fn bucket(c: Code, found: [u64], mut out: Vec<Group>) {
+    let places: Vec<u32> = []
+    for k in 0..found.len() {
+        let place = (found[k] & 0xFFFF_FFFF).to_u32()
+        // A place that recurs within half a window is inside a short repeating pattern: a table.
+        let near = (k > 0 && place.to_u64() - (found[k - 1] & 0xFFFF_FFFF) < c.window / 2)
+            || (k + 1 < found.len() && (found[k + 1] & 0xFFFF_FFFF) - place.to_u64() < c.window / 2)
+        if !near { places.push(place) }
+    }
+    if places.len() < 2 || !differs_before(c, places.view_of()) { return }
+    places.sort_unstable_by({ a, b => compare(c, a, b) })
+    // Neighbours agree the longest, so the maximal sets are the intervals of this list.
+    let stack: Vec<(u64, u64)> = []
+    for k in 1..places.len() + 1 {
+        let shared = if k < places.len() { agree(c.at(places[k - 1]), c.at(places[k])) } else { 0 }
+        let from = k - 1
+        while stack.len() > 0 && stack[stack.len() - 1].0 > shared {
+            let (len, start) = stack[stack.len() - 1]
+            let _ = stack.try_pop()
+            let set: [u32] = places.view_of()[start..k]
+            if len >= c.window && differs_before(c, set) && whole_lines(c, Group { len: len.to_u32(), places: set.to_vec() }) is .Some(g) { out.push(g) }
+            from = start
+        }
+        if shared >= c.window && (stack.len() == 0 || stack[stack.len() - 1].0 < shared) { stack.push((shared, from)) }
+    }
+}
+
+/// When the token before every place is the same, the match one token earlier covers this one.
+fn differs_before(c: Code, places: [u32]) -> bool {
+    let first = c.before(places[0])
+    if first is .None { return true }
+    for p in places { if c.before(p) != first { return true } }
+    false
+}
+
+/// The symbol before a place, unless a run starts there.
+priv fn Code.before(c: Code, place: u32) -> Option<u32> {
+    let r = c.run_at(place)
+    if place == r.start { .None } else { .Some(c.tokens(r, place - r.start - 1).at(0)) }
+}
+
+/// How many tokens are the same at the start of both.
+fn agree(a: bandage.symbols.Stretch, b: bandage.symbols.Stretch) -> u64 {
+    let len = std.num.min(a.len, b.len)
+    let n: u64 = 0
+    while n < len && a.at(n) == b.at(n) { n += 1 }
+    n
+}
+
+/// Orders places by the code there. What runs out comes last.
+priv fn compare(c: Code, a: u32, b: u32) -> std.Ordering {
+    let x = c.at(a)
+    let y = c.at(b)
+    let n = agree(x, y)
+    if n < x.len && n < y.len { return x.at(n).cmp(y.at(n)) }
+    if n < x.len { .Less } else if n < y.len { .Greater } else { a.cmp(b) }
+}
+
+/// Drops what is inside a bigger clone.
+fn settle(c: Code, move groups: Vec<Group>) -> Vec<Group> {
+    groups.sort_by({ a, b => b.len.cmp(a.len).then(b.places.len().cmp(a.places.len())).then(a.places.cmp(b.places)) })
+    let cover: Vec<Vec<Span>> = [[] for _ in 0..c.len / BLOCK + 1]
+    let out: Vec<Group> = []
+    for d in groups {
+        if is_covered(cover, d) { continue }
+        for q in d.places {
+            for b in q / BLOCK..(q + d.len - 1) / BLOCK + 1 { cover[b.to_u64()].push(Span { from: q, to: q + d.len, group: out.len().to_u32() }) }
+        }
+        out.push(Group { len: d.len, places: d.places.clone() })
+    }
+    out
+}
+
+/// Trims to complete code, and drops what is too small or overlapping.
+fn whole_lines(c: Code, r: Group) -> Option<Group> {
+    let places = r.places.clone()
+    places.sort()
+    let (skip, len) = longest_trim(c, places, r.len)
+    if len.to_u64() < c.window { return .None }
+    let kept: Vec<u32> = []
+    for q in places {
+        let at = q + skip
+        if kept.len() == 0 || at >= kept[kept.len() - 1] + len { kept.push(at) }
+    }
+    if kept.len() < 2 { return .None }
+    for at in kept { if where_is(c, at, len).lines() >= c.min_lines { return .Some(Group { len, places: kept }) } }
+    .None
+}
+
+/// The trim that keeps the most, over all copies: their lines may break in other places, and which comes first is up to
+/// the names of the files.
+priv fn longest_trim(c: Code, places: Vec<u32>, len: u32) -> (u32, u32) {
+    let best: (u32, u32) = (0, 0)
+    for at in places {
+        if trim(c, at, len) is .Some(t) && (t.1 > best.1 || (t.1 == best.1 && t.0 < best.0)) { best = t }
+        if best.1 == len { break }
+    }
+    best
+}
+
+/// A place of a clone that is reported. They are listed for each block of tokens they reach into: a number for
+/// each token would be a lot of memory to touch, and few tokens are in a clone.
+@derive(Copy)
+priv struct Span { from: u32, to: u32, group: u32 }
+
+priv const BLOCK: u32 = 1024
+
+/// The biggest clone reported that has the token at `place`.
+priv fn holder(cover: Vec<Vec<Span>>, place: u32) -> Option<u32> {
+    for s in cover[(place / BLOCK).to_u64()] { if s.from <= place && place < s.to { return .Some(s.group) } }
+    .None
+}
+
+/// Whether every place lies in one bigger clone.
+priv fn is_covered(cover: Vec<Vec<Span>>, d: Group) -> bool {
+    let first = holder(cover, d.places[0])
+    if first is .None { return false }
+    for q in d.places { if holder(cover, q) != first || holder(cover, q + d.len - 1) != first { return false } }
+    true
+}
+
+/// The longest part of `at..at + len` made of whole lines whose brackets all close inside it: how
+/// many tokens to skip, and how many are left.
+priv fn trim(c: Code, at: u32, len: u32) -> Option<(u32, u32)> {
+    let run = c.run_at(at)
+    let file: view bandage.project.File = c.files[run.file.to_u64()]
+    let base = run.token + (at - run.start)
+    let turn = file.turn_after(base) - 1
+    let best: Option<(u32, u32)> = .None
+    let best_len: u32 = 0
+    // The first line start at each open bracket level. A close whose open is outside starts afresh.
+    let starts: Vec<Option<u32>> = [.None]
+    for i in 0..len + 1 {
+        let k = (base + i).to_u64()
+        let level = starts.len() - 1
+        while turn < file.turns.len() && file.turns[turn].at < base + i { turn += 1 }
+        if k >= file.code.len() || (turn < file.turns.len() && file.turns[turn].at == base + i && file.turns[turn].starts_line()) {
+            match starts[level] {
+                .Some(from) => { if i - from > best_len { best_len = i - from; best = .Some((from, best_len)) } }
+                .None => { starts[level] = .Some(i) }
+            }
+        }
+        if i == len || k >= file.code.len() { break }
+        if bandage.lex.is_open(file.code.at(k)) { starts.push(.None) }
+        else if bandage.lex.is_close(file.code.at(k)) {
+            let _ = starts.try_pop()
+            if starts.len() == 0 { starts.push(.None) }
+        }
+    }
+    best
+}
+
+priv fn where_is(c: Code, at: u32, len: u32) -> Copy {
+    let r = c.run_at(at)
+    let file: view bandage.project.File = c.files[r.file.to_u64()]
+    let first = r.token + (at - r.start)
+    let text = c.names.text_of(c.at(at).at((len - 1).to_u64()))
+    Copy { file: r.file, first: file.line_of(first), last: file.line_of(first + len - 1) + bandage.lex.lines_in(text) }
+}
+
+priv fn describe(c: Code, d: Group) -> Clone {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    let code = c.at(d.places[0])
+    for i in 0..d.len.to_u64() {
+        h = std.hash.fnv1a_from(h, c.names.text_of(code.at(i)))
+        h = std.hash.fnv1a_from(h, " ")
+    }
+    Clone { name: "dup:${bandage.finding.hex(h)}", len: d.len, copies: [where_is(c, at, d.len) for at in d.places] }
+}
+
+priv fn report(p: bandage.project.Project, d: Clone, mut sink: bandage.finding.Sink) {
+    let home = d.copies[0]
+    let places = [bandage.finding.Place { path: p.files[x.file.to_u64()].path.clone(), line: x.first, end_line: x.last, note: "copy" } for x in d.copies]
+    let lines: u32 = 0
+    for x in d.copies { lines = std.num.max(lines, x.lines()) }
+    let message = "$lines repeated lines (${d.len} tokens)"
+    sink.add_with(.CodeDuplication, p.files[home.file.to_u64()].path, home.first, home.last, d.name, message, d.copies.len().to_u32(), move places)
+}

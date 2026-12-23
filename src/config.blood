@@ -1,0 +1,180 @@
+/// `bandage.toml` to settings. Unknown keys and rule names are errors, so a typo cannot quietly turn
+/// a check off.
+namespace bandage.config
+
+/// Either what `from` may use, or who may use `to`; the other name is empty.
+pub struct Boundary {
+    pub from: str
+    pub deny: Vec<str>
+    /// When set, the only namespaces allowed besides `from` itself.
+    pub allow: Option<Vec<str>>
+    pub to: str
+    pub only_from: Vec<str>
+    /// Printed with each violation.
+    pub reason: str
+}
+
+/// What a number must be stands in its type, so the compiler refuses one from a file or an option that nobody looked at.
+/// A window much shorter than 10 tokens finds a clone in every other line.
+pub type Tokens = u32 where self >= 10 && self <= 1_000_000
+
+pub type Count = u32 where self >= 1 && self <= 1_000_000
+
+pub type Percent = f64 where self >= 0.0 && self <= 100.0
+
+pub struct Config {
+    pub ignore: Vec<str>
+    pub entry: Vec<str>
+    pub public_packages: Vec<str>
+    pub ignore_dependencies: Vec<str>
+    /// Severities in the order of `bandage.rules.TABLE`.
+    pub severity: Vec<bandage.rules.Severity>
+    pub min_tokens: Tokens
+    pub min_lines: Count
+    pub threshold: Option<Percent>
+    pub include_tests: bool
+    pub max_complexity: Count
+    /// Namespaces from the top down: each may use only the ones after it.
+    pub layers: Vec<str>
+    pub boundaries: Vec<Boundary>
+}
+
+pub struct Bad { pub message: str }
+
+pub fn Config.new() -> Config {
+    Config {
+        ignore: [], entry: [], public_packages: [], ignore_dependencies: []
+        severity: [i.default for i in bandage.rules.TABLE]
+        min_tokens: 50, min_lines: 5, threshold: .None, include_tests: false
+        max_complexity: 25, layers: []
+        boundaries: []
+    }
+}
+
+pub fn Config.severity_of(c: Config, r: bandage.rules.Rule) -> bandage.rules.Severity { c.severity[r.index()] }
+
+pub fn parse(text: str) -> Config fails { Bad } {
+    let root = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Bad { message: "line $line, column $col: $msg" }
+    }
+    let c = Config.new()
+    for e in entries(root, "the file")? {
+        match e.key {
+            "ignore" => { c.ignore = texts(e.value, e.key)? }
+            "entry" => { c.entry = texts(e.value, e.key)? }
+            "public_packages" => { c.public_packages = texts(e.value, e.key)? }
+            "ignore_dependencies" => { c.ignore_dependencies = texts(e.value, e.key)? }
+            "rules" => read_rules(e.value, mut c)?
+            "duplication" => read_duplication(e.value, mut c)?
+            "complexity" => read_complexity(e.value, mut c)?
+            "layers" => { c.layers = texts(e.value, e.key)? }
+            "boundary" => read_boundaries(e.value, mut c)?
+            _ => fail unknown("key", e.key)
+        }
+    }
+    c
+}
+
+priv fn read_rules(v: toml.Value, mut c: Config) fails { Bad } {
+    for e in entries(v, "[rules]")? {
+        let .Some(rule) = bandage.rules.find(e.key) else { fail unknown("rule", e.key) }
+        let word = text(e.value, e.key)?
+        let .Some(s) = bandage.rules.Severity.parse(word) else {
+            fail Bad { message: "rules.${e.key}: \"$word\" is not a severity; use \"error\", \"warn\" or \"off\"" }
+        }
+        c.severity[rule.index()] = s
+    }
+}
+
+priv fn read_duplication(v: toml.Value, mut c: Config) fails { Bad } {
+    for e in entries(v, "[duplication]")? {
+        match e.key {
+            "min_tokens" => { c.min_tokens = tokens(whole(e.value), e.key)? }
+            "min_lines" => { c.min_lines = count(whole(e.value), e.key)? }
+            "threshold" => { c.threshold = .Some(percent(number(e.value), e.key)?) }
+            "include_tests" => {
+                let .Bool { v: b } = e.value else { fail Bad { message: "duplication.include_tests: expected true or false" } }
+                c.include_tests = b
+            }
+            _ => fail unknown("key", "duplication.${e.key}")
+        }
+    }
+}
+
+priv fn read_complexity(v: toml.Value, mut c: Config) fails { Bad } {
+    for e in entries(v, "[complexity]")? {
+        if e.key != "max" { fail unknown("key", "complexity.${e.key}") }
+        c.max_complexity = count(whole(e.value), e.key)?
+    }
+}
+
+priv fn read_boundaries(v: toml.Value, mut c: Config) fails { Bad } {
+    let .Array { items } = v else { fail Bad { message: "boundary: write [[boundary]]" } }
+    for item in items {
+        let b = Boundary { from: "", deny: [], allow: .None, to: "", only_from: [], reason: "" }
+        for e in entries(item, "[[boundary]]")? {
+            match e.key {
+                "from" => { b.from = text(e.value, e.key)? }
+                "deny" => { b.deny = texts(e.value, e.key)? }
+                "allow" => { b.allow = .Some(texts(e.value, e.key)?) }
+                "to" => { b.to = text(e.value, e.key)? }
+                "only_from" => { b.only_from = texts(e.value, e.key)? }
+                "reason" => { b.reason = text(e.value, e.key)? }
+                _ => fail unknown("key", "boundary.${e.key}")
+            }
+        }
+        check_boundary(b)?
+        c.boundaries.push(move b)
+    }
+}
+
+priv fn check_boundary(b: Boundary) fails { Bad } {
+    if b.to != "" {
+        if b.from != "" || b.deny.len() > 0 || b.allow is .Some(_) { fail Bad { message: "boundary to \"${b.to}\": takes `only_from` and nothing else" } }
+        if b.only_from.len() == 0 { fail Bad { message: "boundary to \"${b.to}\": `only_from` is missing" } }
+        return
+    }
+    if b.from == "" { fail Bad { message: "boundary: needs `from` or `to`" } }
+    if b.only_from.len() > 0 { fail Bad { message: "boundary from \"${b.from}\": `only_from` goes with `to`" } }
+    if b.deny.len() == 0 && b.allow is .None { fail Bad { message: "boundary from \"${b.from}\": needs `deny` or `allow`" } }
+    if b.deny.len() > 0 && b.allow is .Some(_) { fail Bad { message: "boundary from \"${b.from}\": use `deny` or `allow`, not both" } }
+}
+
+priv fn unknown(what: str, name: str) -> Bad { Bad { message: "unknown $what `$name`" } }
+
+priv fn entries(v: toml.Value, what: str) -> Vec<toml.Entry> fails { Bad } {
+    let .Table { entries } = v else { fail Bad { message: "$what: expected a table" } }
+    entries.clone()
+}
+
+priv fn text(v: toml.Value, key: str) -> str fails { Bad } {
+    let .Str { v: s } = v else { fail Bad { message: "$key: expected a string" } }
+    s.clone()
+}
+
+priv fn texts(v: toml.Value, key: str) -> Vec<str> fails { Bad } {
+    let .Array { items } = v else { fail Bad { message: "$key: expected a list of strings" } }
+    let out: Vec<str> = []
+    for item in items { out.push(text(item, key)?) }
+    out
+}
+
+/// The number, or 0, which no rule allows.
+priv fn whole(v: toml.Value) -> u32 { if v is .Int { v: n } && n > 0 && n <= 1_000_000 { n.to_u32() } else { 0 } }
+
+priv fn number(v: toml.Value) -> f64 { match v { .Int { v: n } => n.to_f64(), .Float { v: x } => x, _ => -1.0 } }
+
+pub fn tokens(n: u32, key: str) -> Tokens fails { Bad } {
+    if Tokens.check(n) is .Some(t) { return t }
+    fail Bad { message: "$key: expected a whole number from 10 to 1000000" }
+}
+
+pub fn count(n: u32, key: str) -> Count fails { Bad } {
+    if Count.check(n) is .Some(c) { return c }
+    fail Bad { message: "$key: expected a whole number from 1 to 1000000" }
+}
+
+pub fn percent(x: f64, key: str) -> Percent fails { Bad } {
+    if Percent.check(x) is .Some(p) { return p }
+    fail Bad { message: "$key: expected a percentage from 0 to 100" }
+}

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-10 2 148 148">
+  <mask id="gap"><path fill="#fff" d="M0 0H128V160H0Z"/><rect x="-1" y="75" width="130" height="46" rx="23" transform="rotate(-32 64 98)"/></mask>
+  <path fill="#dc1f3a" mask="url(#gap)" d="M64 6C70 28 110 62 110 100A46 46 0 1 1 18 100C18 62 58 28 64 6Z"/>
+  <g transform="rotate(-32 64 98)">
+    <rect x="5" y="81" width="118" height="34" rx="17" fill="#f2c9a1"/>
+    <rect x="44" y="81" width="40" height="34" fill="#fbe6cf"/>
+    <g fill="#d79f6d"><circle cx="32" cy="91" r="2.6"/><circle cx="32" cy="105" r="2.6"/><circle cx="21" cy="98" r="2.6"/><circle cx="96" cy="91" r="2.6"/><circle cx="96" cy="105" r="2.6"/><circle cx="107" cy="98" r="2.6"/></g>
+  </g>
+</svg>

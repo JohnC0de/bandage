@@ -1,0 +1,53 @@
+/// The config file `bandage init` writes: every setting, commented out at its default.
+namespace bandage.init
+
+pub fn text() -> str {
+    let out = std.text.Builder.new()
+    out.push_str(HEAD)
+    let c = bandage.config.Config.new()
+    for info in bandage.rules.TABLE { out.push_str("# ${info.code} = \"${info.default.word()}\"\n") }
+    out.push_str("""
+
+        # [duplication]
+        # min_tokens = ${c.min_tokens.to_u64()}
+        # min_lines = ${c.min_lines.to_u64()}
+        # threshold = 5.0          # fail when more than this percentage of lines is repeated
+        # include_tests = false
+
+        # [complexity]
+        # max = ${c.max_complexity.to_u64()}
+
+        # [[boundary]]
+        # from = "app.domain"      # this namespace and everything under it
+        # deny = ["app.http"]      # or: allow = ["std", "app.types"], and nothing else
+
+        # [[boundary]]
+        # to = "std.sys.Process.exit"     # a namespace, a package or one definition
+        # only_from = ["app.cli"]
+
+        """)
+    out.finish()
+}
+
+priv const HEAD: str = """
+    # Settings for bandage. Everything is optional; what is commented out is the default.
+
+    # Path globs. Nothing is reported in these files, and what they use still counts as used.
+    # ignore = ["gen/**"]
+
+    # Full names something outside the workspace calls. `*` matches anything.
+    # entry = ["app.plugins.*"]
+
+    # Packages with users outside the workspace: their public items are never `unused-export`.
+    # public_packages = ["client"]
+
+    # Dependencies to keep though nothing here uses them.
+    # ignore_dependencies = ["tls"]
+
+    # Namespaces from the top down. Each may use only the ones after it.
+    # layers = ["app.view", "app.logic", "app.store"]
+
+    # "error" fails the run, "warn" is only reported, "off" is not looked for.
+    [rules]
+
+    """

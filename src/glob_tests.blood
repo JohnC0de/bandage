@@ -1,0 +1,24 @@
+namespace bandage.glob_tests
+
+test "path globs" {
+    assert bandage.glob.path("gen/**", "gen/a/b.blood") && bandage.glob.path("pkg/**", "pkg")
+    assert bandage.glob.path("gen/*.blood", "gen/a.blood") && !bandage.glob.path("gen/*.blood", "gen/a/b.blood")
+    assert bandage.glob.path("**/b.blood", "b.blood") && bandage.glob.path("**/b.blood", "x/y/b.blood")
+    assert !bandage.glob.path("gen/**", "generated/a.blood") && !bandage.glob.path("a", "ab")
+}
+
+test "name patterns cross dots" {
+    assert bandage.glob.name("app.plugins.*", "app.plugins.a.b") && !bandage.glob.name("app.plugins.*", "app.other")
+    assert bandage.glob.name("*", "") && bandage.glob.name("a*c*e", "abcde")
+}
+
+test "manifest specs name files, directories and patterns" {
+    assert bandage.glob.spec("generated", "generated/a.blood") && bandage.glob.spec("generated/", "generated/a.blood")
+    assert bandage.glob.spec("a.blood", "a.blood") && !bandage.glob.spec("gen", "generated/a.blood")
+    assert bandage.glob.spec("compiler/*_tests.blood", "compiler/asm/x/y_tests.blood")
+}
+
+test "many stars stay fast" {
+    let long = "a".repeat(4000)
+    assert !bandage.glob.name("*a*a*a*a*a*a*a*a*a*b", long) && !bandage.glob.path("**/*a*a*a*a*a*b/**", long)
+}

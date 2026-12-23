@@ -1,0 +1,30 @@
+namespace bandage.symbols_tests
+
+/// What is pushed is what is read, by the project's numbers too.
+fn same(syms: Vec<u32>) -> bool {
+    let s = bandage.symbols.Symbols.with_capacity(0)
+    for x in syms { s.push(x) }
+    let ids = [i.to_u32() * 3 for i in 0..200_000]
+    let all: Vec<u32> = [7]
+    s.stretch(ids, 1, (syms.len() - 1).to_u32()).copy_to(mut all)
+    let ok = s.len() == syms.len() && s.at(0) == syms[0] && all.len() == syms.len() - 1
+    for i in 1..syms.len() { ok = ok && s.at(i) == syms[i] && all[i - 1] == syms[i] * 3 }
+    ok
+}
+
+test "symbols of any size are read as they were put in" {
+    assert same([0, 1, 65_535]) && same([65_536, 1]) && same([5, 65_535, 70_000, 2, 199_999, 65_536])
+}
+
+test "symbols on both sides of half a word are read as they were put in" {
+    verify.property(.{ name: "symbols", trials: 400 }) { mut t =>
+        let syms = t.vec<u32>(12) { mut t => match t.pick(4) {
+            0 => t.uint_span(0, 3)
+            1 => t.uint_span(65_533, 65_538)
+            2 => t.uint_span(131_070, 131_074)
+            _ => t.uint_span(0, 199_999)
+        }.to_u32() }
+        t.show("symbols", syms)
+        syms.len() == 0 || same(syms)
+    }
+}

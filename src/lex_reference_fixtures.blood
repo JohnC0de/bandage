@@ -1,0 +1,256 @@
+/// A second lexer, as plain as it can be: it goes byte by byte. What it says of a text is what
+/// `bandage.lex` has to say.
+namespace bandage.lex_reference
+
+priv struct Token { kind: str, text: str, line: u32, newline: bool, raw: bool }
+
+/// `lines` has the line of each byte, and of the end.
+priv struct Slow { lines: Vec<u32>, hole_tokens: Vec<Token>, holes: Vec<str>, comments: Vec<str> }
+
+priv struct Bad { at: u64, message: str }
+
+priv fn lines_of(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = [1]
+    for c in b { out.push(out[out.len() - 1] + (if c == '\n' { 1 } else { 0 })) }
+    out
+}
+
+/// The byte at `at`, or zero past the end.
+priv fn byte(b: [u8], at: u64) -> u8 { if at < b.len() { b[at] } else { 0 } }
+
+priv fn starts(b: [u8], at: u64, what: str) -> bool { for i in 0..what.len() { if byte(b, at + i) != what.byte(i) { break false } } else { true } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c > 127 }
+
+priv fn past_word(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && is_word(b[i]) { i += 1 }
+    i
+}
+
+/// Reads tokens into `out` up to the end, or in a hole up to the brace that closes it. `owner` is the outermost
+/// string around a hole.
+priv fn read(b: [u8], from: u64, owner: Option<u64>, mut out: Vec<Token>, mut s: Slow) -> u64 fails { Bad } {
+    let at = from
+    let depth: u64 = 0
+    let newline = true
+    while at < b.len() {
+        let c = b[at]
+        if c == '\n' { newline = true }
+        if c is '\n' | ' ' | '\t' | '\r' { at += 1; continue }
+        if starts(b, at, "//") {
+            let end = at
+            while end < b.len() && !(b[end] is '\n' | '\r') { end += 1 }
+            s.comments.push("${s.lines[at]} $at $end ${byte(b, at + 2) == '/'}")
+            at = end
+            continue
+        }
+        if owner is .Some(_) && c == '}' && depth == 0 { return at + 1 }
+        if c == '{' { depth += 1 }
+        if c == '}' && depth > 0 { depth -= 1 }
+        let holder = owner ?? out.len()
+        let (kind, end) = token_end(b, at, holder, mut s)?
+        let raw = kind == "word" && starts(b, at, "r#")
+        let text = std.text.from_utf8_lossy(b[(if raw { at + 2 } else { at })..end])
+        out.push(Token { kind, text, line: s.lines[at], newline, raw })
+        newline = false
+        at = end
+    }
+    if owner is .Some(_) { fail Bad { at: from, message: "unclosed `$${` in a string" } }
+    at
+}
+
+priv fn token_end(b: [u8], at: u64, holder: u64, mut s: Slow) -> (str, u64) fails { Bad } {
+    let c = b[at]
+    if starts(b, at, "\"\"\"") { return ("string", past_text(b, at + 3, "\"\"\"", .Some(holder), mut s)?) }
+    if c == '"' { return ("string", past_text(b, at + 1, "\"", .Some(holder), mut s)?) }
+    if starts(b, at, "b\"") || starts(b, at, "c\"") { return ("string", past_text(b, at + 2, "\"", .None, mut s)?) }
+    if c == 'r' {
+        let hashes: u64 = 0
+        while byte(b, at + 1 + hashes) == '#' { hashes += 1 }
+        if byte(b, at + 1 + hashes) == '"' {
+            let close = "\"${std.text.repeat("#", hashes)}"
+            for i in at + 2 + hashes..b.len() { if starts(b, i, close) { return ("string", i + close.len()) } }
+            fail Bad { at, message: "unclosed raw string" }
+        }
+        if hashes > 0 { return ("word", past_word(b, at + 2)) }
+    }
+    if c == '\'' {
+        let i = at + 1
+        while i < b.len() && b[i] != '\n' {
+            if b[i] == '\\' { i += 2 } else if b[i] == '\'' && i > at + 1 { return ("char", i + 1) } else { i += 1 }
+        }
+        fail Bad { at, message: "unclosed character literal" }
+    }
+    if is_digit(c) { return ("number", past_number(b, at)) }
+    if is_word(c) { return ("word", past_word(b, at)) }
+    if starts(b, at, "@#") { return ("mark", past_word(b, at + 2)) }
+    for mark in MARKS { if starts(b, at, mark) { return ("mark", at + mark.len()) } }
+    fail Bad { at, message: "unexpected character" }
+}
+
+/// Longer ones first.
+priv const MARKS: [str; 40] = [
+    "...", "..", "==", "=>", ">=", ">>", "->", "<=", "<<", "&&", "||", "??", "!=",
+    ".", "=", "-", "<", ">", "&", "|", "!", "?", "@", ",", ";", ":", "(", ")", "[", "]", "{", "}", "+", "*", "/", "%", "^", "~", "$$", "$$",
+]
+
+/// After a dot stands an index, which has no fraction. The dot of a range is no such dot.
+priv fn past_number(b: [u8], at: u64) -> u64 {
+    let is_index = at > 0 && b[at - 1] == '.' && !(at > 1 && b[at - 2] == '.')
+    let end = past_word(b, at)
+    if is_index || starts(b, at, "0x") || starts(b, at, "0X") { return end }
+    if byte(b, end) == '.' && is_digit(byte(b, end + 1)) { end = past_word(b, end + 1) }
+    if b[end - 1] is 'e' | 'E' && byte(b, end) is '+' | '-' && is_digit(byte(b, end + 1)) { end = past_word(b, end + 1) }
+    end
+}
+
+/// The end of a string whose text starts at `from`. Without a `holder` it has no holes.
+priv fn past_text(b: [u8], from: u64, close: str, holder: Option<u64>, mut s: Slow) -> u64 fails { Bad } {
+    let at = from
+    while at < b.len() {
+        if b[at] == '\\' { at += 2; continue }
+        if starts(b, at, close) { return at + close.len() }
+        if b[at] == '$' && holder is .Some(owner) {
+            let next = byte(b, at + 1)
+            if next == '$' { at += 2; continue }
+            if next == '{' {
+                let found: Vec<Token> = []
+                at = read(b, at + 2, holder, mut found, mut s)?
+                s.add_hole(owner, move found)
+                continue
+            }
+            if is_word(next) && !is_digit(next) {
+                let end = past_word(b, at + 1)
+                s.add_hole(owner, [Token { kind: "word", text: std.text.from_utf8_lossy(b[at + 1..end]), line: s.lines[at], newline: false, raw: false }])
+                at = end
+                continue
+            }
+        }
+        at += 1
+    }
+    fail Bad { at: from, message: "unclosed string" }
+}
+
+priv fn Slow.add_hole(mut s: Slow, owner: u64, move found: Vec<Token>) {
+    let from = s.hole_tokens.len()
+    s.hole_tokens.append_move(found)
+    s.holes.push("$owner $from ${s.hole_tokens.len()}")
+}
+
+/// For each token the index of its partner, or what is wrong.
+priv fn pair(tokens: Vec<Token>) -> (Vec<u64>, str) {
+    let out = [i for i in 0..tokens.len()]
+    let open: Vec<u64> = []
+    for i in 0..tokens.len() {
+        if tokens[i].kind != "mark" { continue }
+        let text = tokens[i].text
+        if text is "(" | "[" | "{" { open.push(i); continue }
+        if !(text is ")" | "]" | "}") { continue }
+        let .Some(from) = open.try_pop() else { return ([], "${tokens[i].line} closing bracket with nothing open") }
+        if !("${tokens[from].text}$text" is "()" | "[]" | "{}") { return ([], "${tokens[from].line} unclosed bracket") }
+        out[i] = from
+        out[from] = i
+    }
+    if open.try_pop() is .Some(from) { return ([], "${tokens[from].line} unclosed bracket") }
+    (out, "")
+}
+
+priv fn Token.told(t: Token) -> str { "${t.kind} `${t.text}` line ${t.line} ${t.newline} ${t.raw}" }
+
+/// Everything a full lex of `src` has to answer, in lines of text.
+priv fn expected(src: str) -> Vec<str> {
+    let b: [u8] = src
+    let s = Slow { lines: lines_of(b), hole_tokens: [], holes: [], comments: [] }
+    let tokens: Vec<Token> = []
+    let from: u64 = 0
+    if starts(b, 0, "#!") { while from < b.len() && !(b[from] is '\n' | '\r') { from += 1 } }
+    let fault = try { let _ = read(b, from, .None, mut tokens, mut s)?; "" } catch { Bad { at, message } => "${s.lines[at]} $message" }
+    let (partner, unpaired) = pair(tokens)
+    let is_bad = fault != "" || unpaired != ""
+    let out = [t.told() for t in tokens]
+    for t in s.hole_tokens { out.push("in a hole ${t.told()}") }
+    for h in s.holes { out.push("hole $h") }
+    for c in s.comments { out.push("comment $c") }
+    if !is_bad { for p in partner { out.push("partner $p") } }
+    // A fault makes every word of the file count as used, so nobody asks for these then.
+    for t in tokens { if !is_bad && t.kind == "string" && t.text.len() > 2 && past_word(t.text, 1) == t.text.len() - 1 { out.push("spelled ${t.text}") } }
+    let line: u32 = 0
+    for i in 0..tokens.len() {
+        if tokens[i].line != line { out.push("turn $i ${tokens[i].line} ${tokens[i].newline}") }
+        line = tokens[i].line
+    }
+    out.push("lines ${s.lines[b.len()]} fault ${if fault != "" { fault } else { unpaired }}")
+    out
+}
+
+priv fn kind_of(t: bandage.lex.Token) -> str { match t.kind() { .Word => "word", .Number => "number", .Str => "string", .Char => "char", .Punct => "mark" } }
+
+priv fn told(t: bandage.lex.Token, names: bandage.lex.Names) -> str { "${kind_of(t)} `${names.text_of(t.sym)}` line ${t.line()} ${t.newline()} ${t.raw()}" }
+
+/// The same from the lexer.
+priv fn actual(l: bandage.lex.Lexed, names: bandage.lex.Names) -> Vec<str> {
+    let out = [told(t, names) for t in l.tokens]
+    for t in l.hole_tokens { out.push("in a hole ${told(t, names)}") }
+    for h in l.holes { out.push("hole ${h.owner} ${h.from} ${h.to}") }
+    for c in l.comments { out.push("comment ${c.line} ${c.lo} ${c.hi} ${c.doc}") }
+    for p in l.partner { out.push("partner $p") }
+    if l.fault is .None { for s in l.spelled { out.push("spelled ${names.text_of(s)}") } }
+    for t in l.turns { out.push("turn ${t.at} ${t.line()} ${t.starts_line()}") }
+    out.push("lines ${l.lines} ${fault_of(l)}")
+    out
+}
+
+priv fn fault_of(l: bandage.lex.Lexed) -> str { if l.fault is .Some(f) { "fault ${f.line} ${f.message}" } else { "fault " } }
+
+/// How the lexer and this one disagree about a text, or nothing.
+pub fn difference(src: str) -> str {
+    let names = bandage.lex.Names.new()
+    let full = bandage.lex.lex(src, mut names)
+    let got = actual(full, names)
+    let want = expected(src)
+    for i in 0..std.num.min(got.len(), want.len()) { if got[i] != want[i] { return "got ${got[i]}, want ${want[i]}" } }
+    if got.len() != want.len() { return "got ${got.len()} lines, want ${want.len()}" }
+    for keep in [bandage.lex.Keep.DeadNames, .CodeNames, .Keywords] {
+        let found = loses(src, full, names, keep)
+        if found != "" { return found }
+    }
+    let few = bandage.lex.Names.new()
+    let shallow = bandage.lex.lex_shallow(src, mut few)
+    if fault_of(shallow) != fault_of(full) || shallow.lines != full.lines { return "shallow: ${shallow.lines} ${fault_of(shallow)}" }
+    if full.fault is .None { hollow(shallow, few, full, names) } else { "" }
+}
+
+/// Whether a lexer that keeps fewer names loses one that it has to keep, or anything else.
+priv fn loses(src: str, full: bandage.lex.Lexed, names: bandage.lex.Names, keep: bandage.lex.Keep) -> str {
+    let known = bandage.lex.Names.new()
+    let few = bandage.lex.lex_keeping(src, mut known, keep)
+    if few.tokens.len() != full.tokens.len() || few.hole_tokens.len() != full.hole_tokens.len() || few.partner != full.partner || few.lines != full.lines || fault_of(few) != fault_of(full) { return "with fewer names: other tokens" }
+    for i in 0..full.tokens.len() {
+        let (a, b) = (few.tokens[i], full.tokens[i])
+        let text = names.text_of(b.sym)
+        if kind_of(a) != kind_of(b) || a.line() != b.line() || a.newline() != b.newline() || a.raw() != b.raw() { return "with fewer names: token $i" }
+        if a.sym != bandage.lex.NO_ID && known.text_of(a.sym) != text { return "with fewer names: `${known.text_of(a.sym)}` for `$text`" }
+        let is_kept = b.kind() is .Punct || (b.kind() is .Word && !(keep is .Keywords && b.sym.to_u64() >= bandage.lex.SEEDS)) || (b.kind() is .Str && text.contains("\n"))
+        if is_kept && a.sym == bandage.lex.NO_ID { return "with fewer names: `$text` is gone" }
+    }
+    if keep is .DeadNames && [known.text_of(s).to_owned() for s in few.spelled] != [names.text_of(s).to_owned() for s in full.spelled] { return "with fewer names: spelled" }
+    ""
+}
+
+/// A shallow lexer leaves out what is inside braces that no other bracket is around. Where it is in doubt it reads
+/// everything.
+priv fn hollow(shallow: bandage.lex.Lexed, few: bandage.lex.Names, full: bandage.lex.Lexed, names: bandage.lex.Names) -> str {
+    if shallow.tokens.len() == full.tokens.len() { return "" }
+    let i: u64 = 0
+    let open: u64 = 0
+    for t in shallow.tokens {
+        let u = full.tokens[i]
+        if kind_of(t) != kind_of(u) || t.line() != u.line() || (t.sym != bandage.lex.NO_ID && few.text_of(t.sym) != names.text_of(u.sym)) { return "shallow: line ${t.line()} for ${u.line()}" }
+        i = if u.sym == bandage.lex.LBRACE && open == 0 { full.partner[i].to_u64() } else { i + 1 }
+        if bandage.lex.is_open(u.sym) { open += 1 } else if bandage.lex.is_close(u.sym) { open -= 1 }
+    }
+    if i == full.tokens.len() { "" } else { "shallow: ends at token $i of ${full.tokens.len()}" }
+}

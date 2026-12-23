@@ -1,0 +1,87 @@
+/// A project that stays in memory while its files change, so that a save costs one file and not all of them.
+namespace bandage.live
+
+pub struct Live {
+    /// The files that `project` was last brought in line with.
+    pub source: bandage.source.Source
+    /// The paths something happened to since then: a file, or a directory, which stands for all in it. The empty path is
+    /// the root.
+    pub named: Set<str>
+    priv project: bandage.project.Project
+    priv groups: Vec<bandage.rules.Group>
+    /// Files read since the whole project was.
+    priv again: u64
+    /// There is no project, because it could not be read.
+    priv is_lost: bool
+}
+
+pub fn Live.open(source: bandage.source.Source, config: bandage.config.Config, groups: Vec<bandage.rules.Group>) -> Live
+    needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
+    Live { source: source.clone(), named: Set.new(), project: bandage.project.build(source, config, groups)?, groups: groups.clone(), again: 0, is_lost: false }
+}
+
+pub fn Live.report(l: Live) -> bandage.check.Report needs { std.tasks.Tasks } { bandage.check.run(l.project) }
+
+/// Brings the project in line with the files, and answers which are not as they were. After a failure there is nothing
+/// to report on until a later call works, and what was named stays so.
+pub fn Live.follow(mut l: Live, source: bandage.source.Source, config: bandage.config.Config) -> Vec<str>
+    needs { bandage.source.Files, std.tasks.Tasks } fails { bandage.project.Bad } {
+    let changed = changes(l.source, source, l.named)
+    let is_new_config = source.config != l.source.config
+    if changed.len() == 0 && !is_new_config && !l.is_lost { l.named.clear(); return [] }
+    l.again += changed.len()
+    let is_new_layout = for path in changed { if bandage.project.is_any_manifest(path) { break true } } else { false }
+    if l.is_lost || is_new_config || is_new_layout || l.again > std.num.max(l.source.paths.len(), KEEP) {
+        // The old one goes first, since a large project twice in memory is a lot.
+        l.is_lost = true
+        l.project = bandage.project.Project.empty()
+        l.project = bandage.project.build(source, config, l.groups)?
+        l.again = 0
+        l.is_lost = false
+    } else {
+        let paths: Set<str> = Set.new()
+        for path in changed { paths.insert(path.clone()) }
+        l.project.update(source, paths)
+    }
+    l.source = source.clone()
+    l.named.clear()
+    if is_new_config { changed.push(bandage.source.CONFIG.clone()) }
+    changed
+}
+
+/// Every update leaves names behind that nothing uses any more. After this many, or as many as the project has
+/// files, it is read anew.
+priv const KEEP: u64 = 1000
+
+/// The files that are named or in a directory that is, and those that came or went without a word.
+priv fn changes(was: bandage.source.Source, now: bandage.source.Source, named: Set<str>) -> Vec<str> {
+    // `was` is an earlier `now`.
+    assert now.is_sorted()
+    let out: Vec<str> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < was.paths.len() || j < now.paths.len() {
+        let order = if i == was.paths.len() { std.Ordering.Greater } else if j == now.paths.len() { std.Ordering.Less } else { was.paths[i].cmp(now.paths[j]) }
+        let path: view str = if order is .Greater { now.paths[j] } else { was.paths[i] }
+        if !(order is .Equal) || is_named(path, named) { out.push(path.to_owned()) }
+        if !(order is .Greater) { i += 1 }
+        if !(order is .Less) { j += 1 }
+    }
+    out
+}
+
+priv fn is_named(path: str, named: Set<str>) -> bool {
+    if named.contains("") || named.contains(path) { return true }
+    for i in 0..path.len() { if path.byte(i) == '/' && named.contains(path[0..i]) { return true } }
+    false
+}
+
+/// How the findings of one moment differ from those of the moment before.
+pub struct Step { pub new: Vec<bandage.finding.Finding>, pub gone: Vec<bandage.finding.Finding> }
+
+/// A finding that grew is a new one too.
+pub fn step(was: Vec<bandage.finding.Finding>, now: Vec<bandage.finding.Finding>, groups: Vec<bandage.rules.Group>) -> Step {
+    let new = now.clone()
+    let _ = bandage.baseline.apply(bandage.baseline.of(was), groups, mut new)
+    let left = bandage.baseline.of(now)
+    Step { new, gone: [f.clone() for f in was if !left.has(f.id())] }
+}

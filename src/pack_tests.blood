@@ -1,0 +1,58 @@
+namespace bandage.syntax
+
+/// A chain as the source of truth: its flags and its words.
+priv struct Written { line: u32, leading: bool, bound: bool, words: Vec<u32> }
+
+priv fn draw_item(mut t: std.Tape) -> Vec<Written> {
+    t.vec<Written>(4) { mut t =>
+        let words: Vec<u32> = [draw_word(mut t)]
+        words.append_move(t.vec<u32>(3) { mut t => draw_word(mut t) })
+        Written { line: if t.pick(8) == 0 { 0x1FFF_FFFF } else { t.pick(200).to_u32() + 1 }, leading: t.bool(), bound: t.bool(), words }
+    }
+}
+
+/// Words are never punctuation, whose semicolon ends a chain.
+priv fn draw_word(mut t: std.Tape) -> u32 {
+    (if t.pick(3) == 0 { t.uint_span(65_534, 65_540) } else { t.uint_span(bandage.lex.NAMESPACE.to_u64(), 200) }).to_u32()
+}
+
+priv fn parsed_of(items: Vec<Vec<Written>>) -> Parsed {
+    let src = "fn f() {}\n".repeat(items.len())
+    let names = bandage.lex.Names.new()
+    let p = parse(bandage.lex.lex(src, mut names), names, mut Said.new(true))
+    p.chains = []
+    p.chain_syms = []
+    for i in 0..items.len() {
+        p.items[i].chains_from = p.chains.len().to_u32()
+        for c in items[i] {
+            p.chains.push(Chain { from: p.chain_syms.len().to_u32(), bits: (c.line << 2) | (if c.leading { 2 } else { 0 }) | (if c.bound { 1 } else { 0 }) })
+            for w in c.words { p.chain_syms.push(w) }
+        }
+        p.items[i].chains_to = p.chains.len().to_u32()
+    }
+    p
+}
+
+test "packed chains are read as they were, item by item" {
+    let ids = [i.to_u32() * 2 + 1 for i in 0..65_541]
+    verify.property(.{ name: "chains", trials: 300 }) { mut t =>
+        let items = t.vec<Vec<Written>>(5) { mut t => draw_item(mut t) }
+        let p = parsed_of(items)
+        p.pack()
+        let ok = p.items.len() == items.len()
+        for i in 0..items.len() {
+            let at: u64 = 0
+            p.each_chain(i, ids, { chain, words =>
+                ok = ok && at < items[i].len() && is_same(items[i][at], chain, words)
+                at += 1
+            })
+            ok = ok && at == items[i].len()
+        }
+        ok
+    }
+}
+
+priv fn is_same(want: Written, c: Chain, words: [u32]) -> bool {
+    if c.line() != want.line || c.leading() != want.leading || c.bound() != want.bound || words.len() != want.words.len() { return false }
+    for i in 0..words.len() { if words[i] != want.words[i] * 2 + 1 { break false } } else { true }
+}

@@ -1,0 +1,113 @@
+/// The report for a person at a terminal: by rule, worst analyses first, with one way out for each.
+namespace bandage.report.human
+
+priv struct Page { out: std.text.Builder, color: bool }
+
+priv const BOLD: str = "1"
+priv const DIM: str = "2"
+priv const RED: str = "31"
+priv const YELLOW: str = "33"
+priv const GREEN: str = "32"
+
+/// The text in a color, if there is any. It may be from outside and holds no color itself.
+priv fn Page.paint(p: Page, code: str, text: str) -> str { if p.color && text != "" { "\u{1b}[${code}m${bandage.report.plain(text)}\u{1b}[0m" } else { bandage.report.plain(text) } }
+
+pub fn render(r: bandage.report.Run, top: u32, color: bool) -> str {
+    let p = Page { out: std.text.Builder.new(), color }
+    let all: view Vec<bandage.finding.Finding> = r.report.findings
+    let i: u64 = 0
+    while i < all.len() {
+        let j = i
+        while j < all.len() && all[j].rule == all[i].rule { j += 1 }
+        section(mut p, r, i, j, top)
+        i = j
+    }
+    summary(mut p, r)
+    let Page { out, .. } = move p
+    out.finish()
+}
+
+/// The findings `from..to`, which share a rule.
+priv fn section(mut p: Page, r: bandage.report.Run, from: u64, to: u64, top: u32) {
+    let all: view Vec<bandage.finding.Finding> = r.report.findings
+    let info = all[from].rule.info()
+    let is_error = all[from].severity is .Error
+    p.out.push_str("${p.paint(if is_error { RED } else { YELLOW }, all[from].severity.word())} ${p.paint(BOLD, info.code)} (${to - from})  ${p.paint(DIM, info.finds)}\n")
+    let end = if top == 0 { to } else { std.num.min(to, from + top.to_u64()) }
+    let width: u64 = 0
+    for k in from..end { width = std.num.max(width, place(r, all[k]).len()) }
+    width = std.num.min(width, 60)
+    for k in from..end {
+        let f = all[k]
+        let at = place(r, f)
+        let gap = std.text.repeat(" ", if at.len() < width { width - at.len() + 2 } else { 2 })
+        p.out.push_str("  $at$gap${what(p, f)}\n")
+        for x in f.related {
+            if f.rule is .CodeDuplication && x.path == f.path && x.line == f.line { continue }
+            let lines = if x.end_line > x.line { "-${x.end_line}" } else { "" }
+            let note = if x.note == "copy" { "" } else { "  ${x.note}" }
+            p.out.push_str(p.paint(DIM, "    ${r.prefix}${x.path}:${x.line}$lines$note"))
+            p.out.push_str("\n")
+        }
+    }
+    if end < to { p.out.push_str("  ${p.paint(DIM, "and ${to - end} more; --top 0 shows all")}\n") }
+    p.out.push_str("  ${p.paint(DIM, "fix: ${info.fix}")}\n\n")
+}
+
+priv fn place(r: bandage.report.Run, f: bandage.finding.Finding) -> str {
+    let last = if f.rule is .CodeDuplication { "-${f.end_line}" } else { "" }
+    bandage.report.plain("${r.prefix}${f.path}:${f.line}$last")
+}
+
+/// The rule's own line already says what is wrong with an unused definition, so its name is enough.
+priv fn what(p: Page, f: bandage.finding.Finding) -> str {
+    if !bandage.report.has_name(f.rule) { return bandage.report.plain(f.text()) }
+    let name = bandage.report.plain(f.name)
+    if f.rule is .HighComplexity { "$name  ${p.paint(DIM, f.text())}" } else { name }
+}
+
+priv fn summary(mut p: Page, r: bandage.report.Run) {
+    let errors = r.count(.Error)
+    let warnings = r.count(.Warn)
+    let new = if r.base is .Some(_) { "new " } else { "" }
+    let line = if errors + warnings == 0 { p.paint(GREEN, "no ${new}findings") }
+        else { "${p.paint(if errors > 0 { RED } else { DIM }, counted(errors, "${new}error"))}, ${p.paint(if warnings > 0 { YELLOW } else { DIM }, counted(warnings, "${new}warning"))}" }
+    p.out.push_str("$line in ${counted(r.report.files, "file")}")
+    if r.base is .Some(base) { p.out.push_str(" since $base") }
+    p.out.push_str("\n")
+    let more: Vec<str> = []
+    if r.report.duplication is .Some(d) { more.push("${std.text.fmt_f64_fixed(d.percent(), 1)}% duplicated") }
+    if r.report.suppressed > 0 { more.push("${r.report.suppressed} suppressed") }
+    let audit = r.base is .Some(_)
+    if r.known.hidden > 0 { more.push(if audit { "${r.known.hidden} already there" } else { "${r.known.hidden} in the baseline" }) }
+    if r.known.gone > 0 { more.push(if audit { "${r.known.gone} fixed" } else { "${r.known.gone} in the baseline no longer found" }) }
+    if more.len() > 0 { p.out.push_str("${p.paint(DIM, std.text.join(more, ", "))}\n") }
+    if r.report.complex is .Some(n) && n > 0 { p.out.push_str("${p.paint(DIM, "${counted(n, "function")} over the complexity limit; `bandage complexity` lists them")}\n") }
+    if r.over is .Some(limit) { p.out.push_str("${p.paint(RED, "error")} duplication is over the limit of $limit%\n") }
+}
+
+/// What a save changed, in a few lines: the files, how the project stands now, and each finding that came or went.
+pub fn step(r: bandage.report.Run, changed: Vec<str>, s: bandage.live.Step, top: u32, millis: u64, color: bool) -> str {
+    let p = Page { out: std.text.Builder.new(), color }
+    let more = if changed.len() > 1 { " and ${counted((changed.len() - 1).to_u32(), "more file")}" } else { "" }
+    let errors = r.count(.Error)
+    let warnings = r.count(.Warn)
+    let stand = if errors + warnings == 0 { p.paint(GREEN, "no findings") } else { "${counted(errors, "error")}, ${counted(warnings, "warning")}" }
+    if r.report.complex is .Some(n) && n > 0 { stand.push(", ${counted(n, "function")} over the complexity limit") }
+    p.out.push_str("${p.paint(BOLD, "${r.prefix}${changed[0]}")}$more: $stand ${p.paint(DIM, "(${millis} ms)")}\n")
+    marked(mut p, r, s.new, top, "+")
+    marked(mut p, r, s.gone, top, "-")
+    let Page { out, .. } = move p
+    out.finish()
+}
+
+priv fn marked(mut p: Page, r: bandage.report.Run, all: Vec<bandage.finding.Finding>, top: u32, sign: str) {
+    let end = if top == 0 { all.len() } else { std.num.min(all.len(), top.to_u64()) }
+    for f in all.view_of()[0..end] {
+        let color = if sign == "-" { GREEN } else if f.severity is .Error { RED } else { YELLOW }
+        p.out.push_str("  ${p.paint(color, sign)} ${place(r, f)}  ${f.severity.word()} ${p.paint(BOLD, f.rule.code())}  ${what(p, f)}\n")
+    }
+    if end < all.len() { p.out.push_str("  $sign ${p.paint(DIM, "and ${all.len() - end} more")}\n") }
+}
+
+priv fn counted(n: u32, noun: str) -> str { "$n $noun${if n == 1 { "" } else { "s" }}" }

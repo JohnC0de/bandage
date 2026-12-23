@@ -1,0 +1,96 @@
+namespace bandage.dupes
+
+/// What `search` finds, found without a hash: every window is compared with every other, token by token.
+priv fn search_slowly(c: Code) -> Vec<Group> {
+    let starts: Vec<u32> = []
+    for r in c.runs { for i in 0..r.len { if (r.len - i).to_u64() >= c.window { starts.push(r.start + i) } } }
+    let out: Vec<Group> = []
+    let is_done: Vec<bool> = Vec.filled(starts.len(), false)
+    for i in 0..starts.len() {
+        if is_done[i] { continue }
+        let same: Vec<u32> = []
+        for j in i..starts.len() { if agree(c.at(starts[i]), c.at(starts[j])) >= c.window { is_done[j] = true; same.push(starts[j]) } }
+        // A place that recurs within half a window is inside a table.
+        let apart: Vec<u32> = []
+        for k in 0..same.len() {
+            let is_near = (k > 0 && (same[k] - same[k - 1]).to_u64() < c.window / 2) || (k + 1 < same.len() && (same[k + 1] - same[k]).to_u64() < c.window / 2)
+            if !is_near { apart.push(same[k]) }
+        }
+        if apart.len() > 1 && differs_before(c, apart.view_of()) { split(c, apart, c.window, mut out) }
+    }
+    out
+}
+
+/// Notes the places as one group when nothing longer holds them all, and goes on with those that share more.
+priv fn split(c: Code, places: Vec<u32>, from: u64, mut out: Vec<Group>) {
+    let len = std.u64.MAX
+    for p in places { len = std.num.min(len, agree(c.at(places[0]), c.at(p))) }
+    if len < from { return }
+    if differs_before(c, places.view_of()) && whole_lines(c, Group { len: len.to_u32(), places: places.clone() }) is .Some(g) { out.push(g) }
+    let left = places.clone()
+    while left.len() > 0 {
+        let with: Vec<u32> = []
+        let without: Vec<u32> = []
+        for p in left { if agree(c.at(left[0]), c.at(p)) > len { with.push(p) } else if p != left[0] { without.push(p) } }
+        if with.len() > 1 { split(c, with, len + 1, mut out) }
+        left = move without
+    }
+}
+
+priv const WORDS: [str; 10] = [" a", " b", "\n", " c", "\nd", " (\n", ")\n", " x {\n", "}\n", ","]
+
+/// Adds a few words to `parts`, a pattern that repeats like the rows of a table, or a copy of what is there.
+priv fn draw_piece(mut t: std.Tape, few: u64, mut parts: Vec<u64>) {
+    match t.pick(3) {
+        0 => parts.append_move(t.vec<u64>(12) { mut t => t.pick(few) })
+        1 => {
+            let row = t.vec<u64>(5) { mut t => t.pick(few) }
+            for _ in 0..2 + t.pick(8) { parts.append_copy(row) }
+            parts.push(t.pick(few))
+        }
+        _ => {
+            if parts.len() == 0 { return }
+            let from = t.pick(parts.len())
+            let copy = parts.view_of()[from..std.num.min(parts.len(), from + 10 + t.pick(25))].to_vec()
+            parts.append_move(copy)
+        }
+    }
+}
+
+/// Two little files of few different words, which share a part of their code.
+priv fn draw_files(mut t: std.Tape) -> Vec<(str, str)> {
+    let few = 2 + t.pick(WORDS.len() - 1)
+    let parts: Vec<u64> = []
+    for _ in 0..1 + t.pick(8) { draw_piece(mut t, few, mut parts) }
+    let cut = t.pick(parts.len() + 1)
+    let a: [u64] = parts.view_of()[0..cut]
+    let b = parts.view_of()[cut..parts.len()].to_vec()
+    // Both may end alike, where a search that stops too early would miss it.
+    if t.bool() { b.append_move(a[cut - std.num.min(cut, 10 + t.pick(10))..cut].to_vec()) }
+    [("a.blood", text_of(a)), ("b.blood", text_of(b.view_of())), ("package.blood", "Package { name: \"a\" }")]
+}
+
+priv fn text_of(parts: [u64]) -> str { std.text.join([WORDS[p].clone() for p in parts], "") }
+
+priv fn listed(groups: Vec<Group>) -> str { std.text.join(["${g.len} at ${g.places}" for g in groups], "; ") }
+
+test "clones are the ones a search without hashes finds" {
+    bandage.world.hold(verify.check(.{ name: "clones", trials: 3000, shrink_replays: 3000 }) { mut t =>
+        let files = draw_files(mut t)
+        let config = bandage.config.Config.new()
+        config.min_tokens = bandage.config.Tokens(10 + t.pick(6).to_u32())
+        config.min_lines = bandage.config.Count(1)
+        t.show("a", files[0].1)
+        t.show("b", files[1].1)
+        t.show("tokens", config.min_tokens.to_u64())
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, bandage.source.Held(files.clone()) } {
+            let p = bandage.project.build(bandage.source.of(files), config, [.Duplication]) ?? bandage.project.Project.empty()
+            let c = read(p)
+            let got = listed(settle(c, search(c)))
+            let want = listed(settle(c, search_slowly(c)))
+            t.show("got", got)
+            t.show("want", want)
+            got == want
+        }
+    })
+}

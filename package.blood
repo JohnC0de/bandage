@@ -1,0 +1,14 @@
+/// `bandage`: dead code, duplication, dependencies, architecture and complexity for Blood workspaces.
+Package {
+    name: "bandage"
+    version: "0.1.0"
+    entry: "bandage.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+    grants: [Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    toolchain: "0.0.20"
+}

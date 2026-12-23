@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Show which findings two builds of bandage do not agree on.
+
+usage: tools/compare OLD NEW WORKSPACE                  what NEW reports and OLD does not, and the reverse
+       tools/compare OLD NEW WORKSPACE --random N       the same on N projects made of its files
+       tools/compare OLD NEW WORKSPACE --audits N       `audit` on N larger ones, with up to 700 files changed
+
+OLD and NEW are bandage binaries. Exits 1 on any difference, so a change that should not touch the
+output can be held to that. The random projects mix files of WORKSPACE, break some of them, and run
+every command at several thread counts, `audit` included. --seed picks other projects, and --files how
+many files the largest has. A project that shows a difference is kept, and its path printed.
+"""
+import argparse, collections, concurrent.futures, json, os, pathlib, random, shutil, subprocess, sys, tempfile
+
+COMMANDS = [[], ["dead-code"], ["architecture"], ["duplication"], ["complexity"]]
+NAMES = ["new", "main", "parse", "len"]
+BROKEN = [b'"', b"{", b"}", b"(", b"${", b"'", b'"""', b"\xff\xfe", b"\r\n", b"\0", "é".encode(), b"\n// bandage-ignore-file\n"]
+COMMENTS = [b"// bandage-ignore-next-line", b"// bandage-ignore-next-line high-complexity -- x", b"// bandage-ignore-next-line nope",
+            b"// bandage-ignore-file code-duplication, unused-function"]
+CONFIGS = ['ignore = ["**/a*"]\n', "[complexity]\nmax = 5\n", 'layers = ["std.sys", "std"]\n[rules]\nmissing-suppression-reason = "warn"\n']
+
+def run(binary, args, cwd, threads=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "BANDAGE_"))}
+    if threads: env["BLOOD_THREADS"] = str(threads)
+    r = subprocess.run([binary, *args], cwd=cwd, capture_output=True, env=env)
+    return r.returncode, r.stdout, r.stderr
+
+def findings(binary, workspace):
+    code, out, err = run(binary, ["--format", "json"], workspace)
+    if code == 2: sys.exit(err.decode())
+    found = json.loads(out)["findings"]
+    # A full run only counts complex functions.
+    found += [f for f in json.loads(run(binary, ["complexity", "--format", "json"], workspace)[1])["findings"] if f not in found]
+    return collections.Counter((f["rule"], f["path"], f["line"], f["name"], f["message"]) for f in found)
+
+def report(old, new, workspace):
+    a, b = findings(old, workspace), findings(new, workspace)
+    for title, only in (("only in NEW", b - a), ("only in OLD", a - b)):
+        for rule, n in sorted(collections.Counter(f[0] for f in only.elements()).items()): print(f"{title}: {n} {rule}")
+        for rule, path, line, name, message in sorted(only.elements())[:40]: print(f"  {path}:{line} {rule} {name}: {message}")
+    print(f"{sum((a & b).values())} findings in both")
+    return a != b
+
+def broken(rng, text):
+    """The text as it is, cut short, with a hole, with something odd in it, or with a comment for bandage."""
+    how = rng.random()
+    if how < .5 or not text: return text
+    at = rng.randrange(len(text))
+    if how < .62: return text[:at]
+    if how < .74: return text[:at] + text[at + rng.choice([1, 2, 5, 60]):]
+    if how < .86: return text[:at] + rng.choice(BROKEN) + text[at:]
+    lines = text.split(b"\n")
+    lines.insert(rng.randrange(len(lines)), rng.choice(COMMENTS))
+    return b"\n".join(lines)
+
+def config(rng):
+    if rng.random() < .4: return rng.choice(CONFIGS)
+    return f"[duplication]\nmin_tokens = {rng.choice([10, 11, 16, 17, 31, 33, 64, 200])}\nmin_lines = {rng.choice([1, 2, 5])}\ninclude_tests = {rng.choice(['true', 'false'])}\n"
+
+def make(rng, root, files, largest):
+    packages = rng.choice([1, 3])
+    homes = [root / f"p{i}" for i in range(packages)] if packages > 1 else [root]
+    if packages > 1: (root / "workspace.blood").write_text("Workspace { members: [%s] }" % ", ".join(f'"p{i}"' for i in range(packages)))
+    for i, home in enumerate(homes):
+        home.mkdir(exist_ok=True)
+        (home / "package.blood").write_text('Package { name: "p%d"%s }' % (i, rng.choice(["", ', entry: "std.main"'])))
+    n = min(len(files), round(largest ** rng.random()))
+    start = rng.randrange(len(files))
+    # Neighbours use each other, and the rest bring variety.
+    for k, path in enumerate(files[start:start + n // 2] + rng.sample(files, n - n // 2)):
+        (rng.choice(homes) / f"{k}_{path.name}").write_bytes(broken(rng, path.read_bytes()))
+    if rng.random() < .8: (root / "bandage.toml").write_text(config(rng))
+
+def git(root, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=root, check=True, capture_output=True)
+
+def commit(root): git(root, "init", "-q", "-b", "main"); git(root, "add", "-A"); git(root, "commit", "-qm", "one")
+
+def edit(rng, root):
+    """Commits the project, then changes, moves and deletes some of its files."""
+    commit(root)
+    for path in sorted(root.rglob("*.blood")):
+        if path.name in ("package.blood", "workspace.blood"): continue
+        how = rng.random()
+        if how < .08: path.unlink()
+        elif how < .16: path.rename(path.with_name("moved_" + path.name))
+        elif how < .5: path.write_bytes(broken(rng, broken(rng, path.read_bytes())))
+
+def change(rng, root):
+    """Changes some of a committed project, up to nearly all of it, as people and tools do."""
+    paths = sorted(p for p in root.rglob("*.blood") if p.name not in ("package.blood", "workspace.blood"))
+    for _ in range(rng.choice([1, 1, 1, 2, 3, 8, 40, 700])):
+        path, other, how = rng.choice(paths), rng.choice(paths), rng.random()
+        text = other.read_bytes() if other.exists() else b""
+        if not path.exists() or how < .2: path.with_name(f"{rng.choice('0az')}{rng.randrange(9999)}_new.blood").write_bytes(text)
+        elif how < .35: path.unlink()
+        elif how < .45: path.rename(path.with_name("moved_" + path.name))
+        elif how < .55: path.write_bytes(text)
+        elif how < .7: path.write_bytes(broken(rng, path.read_bytes()))
+        else:
+            lines, more = path.read_bytes().split(b"\n"), text.split(b"\n")[:rng.choice([1, 5, 60])]
+            at = rng.randrange(len(lines))
+            lines[at:at + rng.choice([0, 1, 3, 30])] = rng.choice([[], more])
+            path.write_bytes(b"\n".join(lines))
+    if rng.random() < .1: (root / "bandage.toml").write_text(config(rng))
+    if rng.random() < .1: paths[0].with_name("package.blood").write_text('Package { name: "q" }')
+
+def audit_differs(old, new, files, seed):
+    rng = random.Random(seed)
+    root = pathlib.Path(tempfile.mkdtemp(prefix=f"bandage-audit-{seed}-"))
+    packages = rng.choice([1, 1, 3])
+    homes = [root / f"p{i}" for i in range(packages)] if packages > 1 else [root]
+    if packages > 1: (root / "workspace.blood").write_text("Workspace { members: [%s] }" % ", ".join(f'"p{i}"' for i in range(packages)))
+    for i, home in enumerate(homes):
+        home.mkdir(exist_ok=True)
+        (home / "package.blood").write_text('Package { name: "p%d" }' % i)
+    start = rng.randrange(len(files))
+    for k, path in enumerate(files[start:start + round(30 * 50 ** rng.random())]): (rng.choice(homes) / f"{k:04}_{path.name}").write_bytes(path.read_bytes())
+    commit(root)
+    change(rng, root)
+    if rng.random() < .3: git(root, "add", "-A")
+    want = run(old, ["audit", "--base", "HEAD", "--format", "json"], root, 8)
+    wrong = [t for t in (1, 6, 32) if run(new, ["audit", "--base", "HEAD", "--format", "json"], root, t) != want]
+    if not wrong: shutil.rmtree(root)
+    return [f"{root}: audit with {t} threads" for t in wrong]
+
+def differs(old, new, files, largest, seed):
+    rng = random.Random(seed)
+    root = pathlib.Path(tempfile.mkdtemp(prefix=f"bandage-{seed}-"))
+    make(rng, root, files, largest)
+    runs = [(c + ["--format", "json"], t) for c in COMMANDS for t in ([1, 3, 32] if not c else [7])]
+    runs.append((["trace", rng.choice(NAMES)], 5))
+    wrong = [f"{' '.join(a)} with {t} threads" for a, t in runs if run(old, a, root, 1) != run(new, a, root, t)]
+    if seed % 4 == 0:
+        edit(rng, root)
+        if run(old, ["audit", "--format", "json"], root, 1) != run(new, ["audit", "--format", "json"], root, 7): wrong.append("audit")
+    if not wrong: shutil.rmtree(root)
+    return [f"{root}: {w}" for w in wrong]
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("old", type=pathlib.Path); ap.add_argument("new", type=pathlib.Path); ap.add_argument("workspace", type=pathlib.Path)
+    ap.add_argument("--random", type=int, metavar="N"); ap.add_argument("--audits", type=int, metavar="N"); ap.add_argument("--seed", type=int, default=0); ap.add_argument("--files", type=int, default=90)
+    args = ap.parse_args()
+    old, new = args.old.resolve(), args.new.resolve()
+    if args.random is None and args.audits is None: sys.exit(1 if report(old, new, args.workspace) else 0)
+    files = sorted(p for p in args.workspace.rglob("*.blood") if p.is_file() and p.name not in ("package.blood", "workspace.blood") and p.stat().st_size < 40000)
+    if not files: sys.exit(f"{args.workspace}: no .blood files")
+    with concurrent.futures.ThreadPoolExecutor(max(1, (os.cpu_count() or 4) // 4)) as pool:
+        jobs = [pool.submit(differs, old, new, files, args.files, args.seed + i) for i in range(args.random or 0)]
+        jobs += [pool.submit(audit_differs, old, new, files, args.seed + i) for i in range(args.audits or 0)]
+        found = [w for j in jobs for w in j.result()]
+    print("\n".join(found[:40] + [f"{len(jobs)} projects, {len(found)} differences"]))
+    sys.exit(1 if found else 0)
+
+main()

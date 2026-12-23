@@ -1,0 +1,36 @@
+namespace bandage.lex_reference_tests
+
+const WORDS: [str; 23] = ["a", "r#b", "fn", "test", "r", "b", "c", "rb", "r#in", "r#", "_", "xxxxxxx", "xxxxxxxx", "xxxxxxxxx", "é", "aé9", "日本", "in", "namespace", "if", "prop",
+    "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", "\"word\""]
+const NUMBERS: [str; 21] = ["0", "1", "12u8", "0x1F", "0b102", "1_000", "1.5", "1.", ".5", "1e9", "1e", "1e+9", "1e-x", "0..12", "1..=x", "1.foo", "1.5.2", "0x1.8p3", "9a9", "p.0.1", "5r\"q\""]
+const STRINGS: [str; 30] = ["\"abc\"", "\"a b\"", "\"", "\"\"", "\"\"\"", "\"\"\"a\nb\"\"\"", "\"$$x\"", "\"$$x.y z\"", "\"$${", "$${", "}\"", "\"$${a}\"", "\"$${a + \"b\"} c\"", "\"$${ {1} }\"",
+    "\"\\\"\"", "\"\\", "r\"a\\\"", "r#\"a\"b\"#", "r##\"x\"#\"##", "b\"$$q\"", "c\"z\"", "'x'", "'\\n'", "'\\''", "'", "'é'", "\"a\n\n b\"", "\"$$$$x\"", "\"$$1\"", "\"$$\""]
+const MARKS: [str; 40] = [".", "..", "...", "..=", "=", "==", "=>", "=>=", "===", ",", ";", ":", "{", "}", "(", ")", "[", "]", "<", "<<=", ">>", "->", "|", "||", "&&", "+", "-", "*", "/", "%", "^", "!", "!=", "?", "??", "@", "@#x", "#", "#!", "`"]
+const OTHER: [str; 9] = ["//", "// c", "/// doc", "//\n", "// \"\n", "/*x*/", "\u{7f}", "\u{a0}", "\0"]
+const BLANKS: [str; 11] = ["", "", " ", "\n", "  ", "\r\n", "\t", "\r", "\n\n\n", "                               ", "                                                               "]
+
+/// Odd tokens in any order, few of them brackets that do not match, so that whole texts get through too.
+fn draw_text(mut t: std.Tape) -> str {
+    let parts = t.vec<str>(14) { mut t =>
+        let part = match t.pick(8) {
+            0 | 1 => WORDS[t.pick(WORDS.len())]
+            2 => NUMBERS[t.pick(NUMBERS.len())]
+            3 | 4 => STRINGS[t.pick(STRINGS.len())]
+            5 | 6 => MARKS[t.pick(MARKS.len())]
+            _ => OTHER[t.pick(OTHER.len())]
+        }
+        "$part${BLANKS[t.pick(BLANKS.len())]}"
+    }
+    let text = std.text.join(parts, "")
+    match t.pick(4) { 0 => "fn f() { $text }", 1 => "f(\"$${$text}\")", _ => text }
+}
+
+test "the lexer says what the plain one does" {
+    bandage.world.hold(verify.check(.{ name: "lexer", trials: 12000, shrink_replays: 2000 }) { mut t =>
+        let text = draw_text(mut t)
+        let found = bandage.lex_reference.difference(text)
+        t.show("text", std.json.encode(text))
+        t.show("found", found)
+        found == ""
+    })
+}

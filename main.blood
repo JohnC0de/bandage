@@ -1,0 +1,516 @@
+namespace bandage
+
+/// Options every analysis takes.
+@derive(cli.Command)
+struct Common {
+    @cli.Command(positional: true, value_name: "PATH", help: "Project, or a part of one to report on (default: the current directory)") path: Option<str>
+    @cli.Command(short: "f", value_name: "FORMAT", default: "human", last_wins: true, help: "human, json, compact, sarif or github") format: bandage.report.Format
+    @cli.Command(value_name: "FILE", help: "Use FILE instead of bandage.toml at the project root") config: Option<str>
+    @cli.Command(value_name: "LEVEL", default: "error", last_wins: true, help: "Exit 1 on a finding this bad: error, warn or never") fail_on: Level
+    @cli.Command(value_name: "N", default: "20", last_wins: true, help: "Findings to print for each rule in human output; 0 for all") top: u32
+    @cli.Command(value_name: "WHEN", default: "auto", last_wins: true, help: "auto, always or never") color: std.sys.ColorMode
+}
+
+@derive(cli.Value, Copy, Eq)
+enum Level { Error, Warn, Never }
+
+@derive(cli.Command)
+struct Accepted {
+    @cli.Command(value_name: "FILE", help: "Hide the findings recorded in FILE") baseline: Option<str>
+    @cli.Command(value_name: "FILE", help: "Record all current findings in FILE and exit 0") save_baseline: Option<str>
+}
+
+@derive(cli.Command, Copy)
+struct Copies {
+    @cli.Command(value_name: "N", help: "Smallest clone, in tokens (default 50)") min_tokens: Option<u32>
+    @cli.Command(value_name: "N", help: "Smallest clone, in lines (default 5)") min_lines: Option<u32>
+    @cli.Command(value_name: "PERCENT", help: "Exit 1 when more than this share of lines is repeated") threshold: Option<f64>
+}
+
+@derive(cli.Command)
+struct Watched {
+    @cli.Command(positional: true, value_name: "PATH", help: "Project, or a part of one to report on (default: the current directory)") path: Option<str>
+    @cli.Command(value_name: "FILE", help: "Use FILE instead of bandage.toml at the project root") config: Option<str>
+    @cli.Command(value_name: "FILE", help: "Hide the findings recorded in FILE") baseline: Option<str>
+    @cli.Command(value_name: "N", default: "20", last_wins: true, help: "Findings to print for each rule, and after a save; 0 for all") top: u32
+    @cli.Command(value_name: "WHEN", default: "auto", last_wins: true, help: "auto, always or never") color: std.sys.ColorMode
+}
+
+@derive(cli.Command)
+enum Cli {
+    @cli.Command(root: true, help: "Find dead code, architecture problems, duplication and complexity in a Blood workspace")
+    Check { common: Common, accepted: Accepted, copies: Copies }
+    @cli.Command(help: "Unused definitions, fields, files and dependencies")
+    DeadCode { common: Common, accepted: Accepted }
+    @cli.Command(help: "Cycles, layers and boundaries", alias: "arch")
+    Architecture { common: Common, accepted: Accepted }
+    @cli.Command(help: "Repeated code", alias: "dupes")
+    Duplication { common: Common, accepted: Accepted, copies: Copies }
+    @cli.Command(help: "Functions that are hard to follow")
+    Complexity {
+        common: Common
+        accepted: Accepted
+        @cli.Command(value_name: "N", help: "Highest cognitive complexity allowed (default 25)") max: Option<u32>
+    }
+    @cli.Command(help: "Only what this change made worse, compared with a git base")
+    Audit {
+        common: Common
+        @cli.Command(value_name: "REF", help: "Compare with the merge base of HEAD and REF (default: BANDAGE_BASE, then the main branch)") base: Option<str>
+    }
+    @cli.Command(help: "Report once, then after each save what it changed, until stopped")
+    Watch { watched: Watched }
+    @cli.Command(help: "Why a definition is live, test-only or dead")
+    Trace {
+        @cli.Command(positional: true, value_name: "NAME", help: "Full name, or the end of one") name: str
+        @cli.Command(positional: true, value_name: "PATH", help: "Project (default: the current directory)") path: Option<str>
+        @cli.Command(value_name: "FILE", help: "Use FILE instead of bandage.toml at the project root") config: Option<str>
+    }
+    @cli.Command(help: "What a rule means and how to fix it, or a list of all rules")
+    Explain { @cli.Command(positional: true, value_name: "RULE", help: "Rule to explain") rule: Option<str> }
+    @cli.Command(help: "Write a commented bandage.toml at the project root")
+    Init { @cli.Command(positional: true, value_name: "PATH", help: "Project (default: the current directory)") path: Option<str> }
+}
+
+/// A run that could not be made. It is exit code 2.
+struct Stop { message: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args_bytes()
+        let spec = cli.with_version(cli.root("bandage", "Dead code, architecture, duplication and complexity for Blood"), "bandage ${bandage.report.VERSION}")
+        cli.Command.spec<Cli>(mut spec, cli.ROOT_CMD)
+        let command: Cli = try {
+            let m = cli.matches_bytes(spec, args)?
+            cli.Command.decode<Cli>(m, cli.ROOT_CMD)?
+        } catch {
+            cli.Usage { message, code, kind, .. } => {
+                if !(kind is .Error { .. }) { return write("${std.text.trim(own_help(message))}\n") }
+                std.sys.Stdio.eprintln(std.text.trim(message))
+                return code
+            }
+        }
+        let is_json = is_json_run(command)
+        try { run(command)? } catch {
+            Stop { message } => {
+                if is_json { let _ = write(bandage.report.json.failure(message)) }
+                say(message)
+                2
+            }
+        }
+    }
+}
+
+/// `cli` lists the options of a bare `bandage` as global on every command's page. None of them is.
+priv fn own_help(page: str) -> str { page.split("\nGlobal Options:\n")[0].clone() }
+
+priv fn is_json_run(c: Cli) -> bool {
+    match c {
+        .Check { common, .. } | .DeadCode { common, .. } | .Architecture { common, .. } | .Duplication { common, .. } | .Complexity { common, .. }
+        | .Audit { common, .. } => common.format is .Json
+        .Watch { .. } | .Trace { .. } | .Explain { .. } | .Init { .. } => false
+    }
+}
+
+/// Prints a line that is no part of the report.
+priv fn say(message: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bandage: ${bandage.report.plain(message)}") }
+
+/// Prints to standard output. A reader that has gone away is not an error.
+priv fn write(text: str) -> u8 needs { std.sys.Stdio } {
+    try { let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?; 0 } catch {
+        std.sys.IoError { kind, .. } => { say("could not write the output: $kind"); 2 }
+    }
+}
+
+fn run(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    match c {
+        .Check { common, accepted, copies } => check("check", bandage.check.EVERYTHING.to_vec(), common, accepted, copies, .None)?
+        .DeadCode { common, accepted } => check("dead-code", [.Dead], common, accepted, no_copies(), .None)?
+        .Architecture { common, accepted } => check("architecture", [.Architecture], common, accepted, no_copies(), .None)?
+        .Duplication { common, accepted, copies } => check("duplication", [.Duplication], common, accepted, copies, .None)?
+        .Complexity { common, accepted, max } => check("complexity", [.Complexity], common, accepted, no_copies(), max)?
+        .Audit { common, base } => audit(common, base ?? "")?
+        .Watch { watched } => watch_files(watched)?
+        .Trace { name, path, config } => {
+            let project = open(path, config)?
+            write(try { provide { bandage.source.OnDisk(project.root.clone()) } { bandage.trace.run(project.source, project.config, name)? } } catch {
+                bandage.project.Bad { message } => fail Stop { message }
+                bandage.trace.NotFound { message } => fail Stop { message }
+            })
+        }
+        .Explain { rule } => explain(rule)?
+        .Init { path } => init(path)?
+    }
+}
+
+priv fn no_copies() -> Copies { Copies { min_tokens: .None, min_lines: .None, threshold: .None } }
+
+struct Opened {
+    /// Absolute.
+    root: str
+    /// What `PATH` picks below the root; empty for all of it.
+    part: str
+    /// From the current directory to the root: empty, or ending in `/`.
+    prefix: str
+    source: bandage.source.Source
+    config: bandage.config.Config
+}
+
+priv fn locate(path: Option<str>) -> (str, str, str) needs { std.sys.Fs } fails { Stop } {
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "no current directory: $kind" } }
+    let wanted = path ?? "."
+    let full = try { std.sys.Fs.resolve(wanted)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "$wanted: $kind" } }
+    let is_there = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+    if !is_there { fail Stop { message: "$wanted: no such file or directory" } }
+    let .Some(root) = bandage.source.find_root(full) else {
+        fail Stop { message: "no workspace.blood or package.blood at or above $wanted" }
+    }
+    let part = std.path.relative(root, full)
+    (root, if part == "." { "" } else { part }, prefix_of(here, root))
+}
+
+/// Relative where that is short: below the current directory, or above it.
+priv fn prefix_of(here: str, root: str) -> str
+    ensures { out => out == "" || out.ends_with("/") } {
+    let up = std.path.relative(here, root)
+    if up == "." { "" } else if !up.starts_with("..") || !std.path.relative(root, here).starts_with("..") { "$up/" } else { "$root/" }
+}
+
+priv fn open(path: Option<str>, config: Option<str>) -> Opened needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let (root, part, prefix) = locate(path)?
+    match move load_opened(root, part, prefix, config) {
+        .Ok(p) => p
+        .Err(message) => fail Stop { message }
+    }
+}
+
+priv fn check(name: str, groups: Vec<bandage.rules.Group>, common: Common, accepted: Accepted, copies: Copies, max: Option<u32>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let project = open(common.path, common.config)?
+    try {
+        if copies.min_tokens is .Some(n) { project.config.min_tokens = bandage.config.tokens(n, "--min-tokens")? }
+        if copies.min_lines is .Some(n) { project.config.min_lines = bandage.config.count(n, "--min-lines")? }
+        if copies.threshold is .Some(x) { project.config.threshold = .Some(bandage.config.percent(x, "--threshold")?) }
+        if max is .Some(n) { project.config.max_complexity = bandage.config.count(n, "--max")? }
+    } catch { bandage.config.Bad { message } => fail Stop { message } }
+    let known: Option<bandage.baseline.Known> = match accepted.baseline {
+        .Some(file) => .Some(read_baseline(file)?)
+        .None => .None
+    }
+    let p = read(project, groups)?
+    let report = bandage.check.run(p)
+    for note in report.notes { say(note) }
+    if accepted.save_baseline is .Some(file) {
+        write_file(file, bandage.baseline.render(report.findings))?
+        say("recorded ${report.findings.len()} findings in $file")
+        return 0
+    }
+    let tally = match known {
+        .Some(k) => bandage.baseline.apply(k, groups, mut report.findings)
+        .None => bandage.baseline.Tally { hidden: 0, gone: 0 }
+    }
+    let over: Option<f64> = .None
+    if report.duplication is .Some(d) && project.config.threshold is .Some(limit) && d.percent() > limit { over = .Some(limit) }
+    narrow(project.part, mut report)
+    if groups.len() > 1 { report.count_complex() }
+    leave(finish(bandage.report.Run { command: name.clone(), prefix: project.prefix, report, known: tally, base: .None, over }, common), p)
+}
+
+/// Ends the run while `_held` is still in memory. A large project takes a tenth of the run to give back
+/// piece by piece, which would happen as soon as nothing uses it any more.
+priv fn leave(code: u8, _held: bandage.project.Project) -> u8 needs { std.sys.Process } {
+    std.sys.Process.exit(code)
+    code
+}
+
+priv fn audit(common: Common, asked: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { Stop } {
+    let (root, part, prefix) = locate(common.path)?
+    let wanted = if asked == "" { std.sys.Env.var_non_empty("BANDAGE_BASE") ?? "" } else { asked.clone() }
+    let everything = bandage.check.EVERYTHING.to_vec()
+    let repo = bandage.audit.Repo.at(root)
+    // The last runs on this thread, as `bandage.project.warm_heap` wants it.
+    let (git_res, now_res) = all {
+        load_git(repo, wanted)
+        load_and_read(root, part, prefix, common.config, everything)
+    }
+    let (project, raw_res) = match move now_res {
+        .Ok(v) => v
+        .Err(message) => fail Stop { message }
+    }
+    let (base, change) = match move git_res {
+        .Ok(v) => v
+        .Err(message) => fail Stop { message }
+    }
+    let raw = match move raw_res {
+        .Ok(r) => r
+        .Err(message) => fail Stop { message }
+    }
+    let (p, report, older) = run_audit_pair(project, move raw, change)
+    for note in report.notes { say(note) }
+    let known = provide { bandage.source.OnDisk(project.root.clone()) } { bandage.audit.known(older, report.findings, project.source, change) }
+    let tally = bandage.baseline.apply(known, everything, mut report.findings)
+    narrow(project.part, mut report)
+    leave(finish(bandage.report.Run { command: "audit", prefix: project.prefix, report, known: tally, base: .Some(base.label), over: .None }, common), p)
+}
+
+/// How long to wait for a change at a time, in milliseconds. In between, some systems look whether the root moved.
+priv const WAIT: u64 = 2000
+
+/// What most often keeps the system from watching.
+priv const LIMIT: str = "; on Linux, fs.inotify.max_user_instances or max_user_watches may be used up"
+
+priv fn watch_files(o: Watched) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { Stop } {
+    let (root, part, prefix) = locate(o.path)?
+    let rules = watch.Config.new()
+    // As `bandage.source.load` does.
+    rules.ignore = [".*"]
+    let w = try { watch.Watch.open(move rules)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "cannot watch files: $kind$LIMIT" } }
+    defer watch.Watch.close(move w)
+    // Before anything is read, so that no change goes unseen.
+    let failures: u64 = 0
+    if w.attach(root) is .None || misses_some(mut w, mut failures) { fail Stop { message: "cannot watch every directory of $root$LIMIT" } }
+    let first = match move load_opened(root, part, prefix, o.config) { .Ok(p) => p, .Err(message) => fail Stop { message } }
+    let everything = bandage.check.EVERYTHING.to_vec()
+    let live = try { provide { bandage.source.OnDisk(root.clone()) } { bandage.live.Live.open(first.source, first.config, everything)? } } catch {
+        bandage.project.Bad { message } => fail Stop { message }
+    }
+    let known: Option<bandage.baseline.Known> = match o.baseline { .Some(file) => .Some(read_baseline(file)?), .None => .None }
+    let color = is_colored(o.color)
+    let (report, tally) = watched_report(live, first, known)
+    let was = report.findings.clone()
+    for note in report.notes { say(note) }
+    report.count_complex()
+    let start = bandage.report.Run { command: "watch", prefix: prefix.clone(), report, known: tally, base: .None, over: .None }
+    if write("${bandage.report.human.render(start, o.top, color)}\nwatching; Ctrl-C stops\n") != 0 { return 2 }
+    let trouble = ""
+    let is_partial = false
+    loop {
+        if !wait_for_change(mut w, root, mut live.named)? {
+            // Not sooner, since directories that come and go fail too.
+            warn_once(mut w, mut failures, mut is_partial)
+            continue
+        }
+        if w.count() == 0 { fail Stop { message: "$root is gone" } }
+        let begin = std.sys.Clock.now()
+        let changed = try { catch_up(mut live, root, part, prefix, o.config)? } catch {
+            Stop { message } => {
+                if message != trouble { say(message) }
+                trouble = message
+                continue
+            }
+        }
+        trouble = ""
+        if changed.len() == 0 { continue }
+        let (next, hidden) = watched_report(live, first, known)
+        let step = bandage.live.step(was, next.findings, everything)
+        was = next.findings.clone()
+        next.count_complex()
+        let r = bandage.report.Run { command: "watch", prefix: prefix.clone(), report: next, known: hidden, base: .None, over: .None }
+        if write(bandage.report.human.step(r, changed, step, o.top, (std.sys.Clock.now() - begin) / 1_000_000, color)) != 0 { return 2 }
+    }
+}
+
+/// Reads what changed on the disk, and answers which files did.
+priv fn catch_up(mut live: bandage.live.Live, root: str, part: str, prefix: str, config: Option<str>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    match move load_opened(root, part, prefix, config) {
+        .Ok(now) => try { provide { bandage.source.OnDisk(root.clone()) } { live.follow(now.source, now.config)? } } catch { bandage.project.Bad { message } => fail Stop { message } }
+        .Err(message) => fail Stop { message }
+    }
+}
+
+/// The findings to show, which are those in the watched part that no baseline hides.
+priv fn watched_report(live: bandage.live.Live, project: Opened, known: Option<bandage.baseline.Known>) -> (bandage.check.Report, bandage.baseline.Tally) needs { std.tasks.Tasks } {
+    let report = live.report()
+    let tally = match known {
+        .Some(k) => bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut report.findings)
+        .None => bandage.baseline.Tally { hidden: 0, gone: 0 }
+    }
+    narrow(project.part, mut report)
+    (report, tally)
+}
+
+/// Whether some directory cannot be watched. One that was gone before it could be is a failure too, so all are tried
+/// again. `known` is how many failures there were the last time.
+priv fn misses_some(mut w: watch.Watch, mut known: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let count = w.watch_errors()
+    if count == known { return false }
+    let _ = w.rescan()
+    known = w.watch_errors()
+    known > count
+}
+
+priv fn warn_once(mut w: watch.Watch, mut failures: u64, mut is_partial: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if is_partial || !misses_some(mut w, mut failures) { return }
+    say("a new directory may go unwatched$LIMIT")
+    is_partial = true
+}
+
+/// Adds what changed to `named`, relative to the root. Answers whether anything did before the wait was over.
+priv fn wait_for_change(mut w: watch.Watch, root: str, mut named: Set<str>) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Stop } {
+    let batch: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    try { let _ = w.next_batch(mut batch, WAIT)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "cannot watch files: $kind" } }
+    for e in batch { let path = std.path.relative(root, e.path); named.insert(if path == "." { "" } else { path }) }
+    // The system had more to say than it could keep, so anything may have changed.
+    if w.take_overflow(mut lost) > 0 { named.insert("") }
+    batch.len() + lost.len() > 0
+}
+
+priv fn run_audit_pair(project: Opened, move raw: bandage.project.Raw, change: bandage.audit.Change) -> (bandage.project.Project, bandage.check.Report, Vec<bandage.finding.Finding>)
+    needs { std.sys.Fs, std.tasks.Tasks } {
+    if change.added.len() == 0 && change.before.len() == 0 {
+        let p = bandage.project.finish_raw(move raw)
+        let report = bandage.check.run(p)
+        let older = report.findings.clone()
+        return (p, report, older)
+    }
+    let touched = touched_paths(change)
+    let older_src = bandage.audit.before(project.source, change)
+    let (p, delta) = provide { bandage.source.OnDisk(project.root.clone()) } {
+        bandage.project.finish_pair(move raw, project.source, older_src, move touched, bandage.audit.texts_before(change))
+    }
+    let report = bandage.check.run(p)
+    let older: Vec<bandage.finding.Finding> = match move delta {
+        .Some(d) => {
+            p.swap_to(move d)
+            bandage.check.run(p).findings
+        }
+        .None => []
+    }
+    (p, report, older)
+}
+
+priv fn load_and_read(root: str, part: str, prefix: str, config: Option<str>, groups: Vec<bandage.rules.Group>) -> Result<(Opened, Result<bandage.project.Raw, str>), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let opened = match move load_opened(root, part, prefix, config) {
+        .Ok(p) => p
+        .Err(message) => return .Err(message)
+    }
+    let raw: Result<bandage.project.Raw, str> = provide { bandage.source.OnDisk(opened.root.clone()) } {
+        try { .Ok(bandage.project.read_raw(opened.source, opened.config, groups)?) } catch {
+            bandage.project.Bad { message } => .Err(message)
+        }
+    }
+    .Ok((opened, raw))
+}
+
+priv fn load_opened(root: str, part: str, prefix: str, config: Option<str>) -> Result<Opened, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let source = try { bandage.source.load(root, config)? } catch {
+            std.sys.IoError { kind, path: at } => fail Stop { message: "$at: $kind" }
+            std.Malformed { .. } => fail Stop { message: "${config ?? bandage.source.CONFIG}: not UTF-8" }
+        }
+        let settings = match source.config {
+            .None => bandage.config.Config.new()
+            .Some(text) => try { bandage.config.parse(text)? } catch {
+                bandage.config.Bad { message } => fail Stop { message: "${config ?? "$prefix${bandage.source.CONFIG}"}: $message" }
+            }
+        }
+        .Ok(Opened { root: root.clone(), part: part.clone(), prefix: prefix.clone(), source, config: settings })
+    } catch { Stop { message } => .Err(message) }
+}
+
+priv fn load_git(repo: bandage.audit.Repo, wanted: str) -> Result<(bandage.audit.Base, bandage.audit.Change), str> needs { std.sys.Process } {
+    try {
+        let b = bandage.audit.find_base(repo, wanted)?
+        let c = bandage.audit.read_change(repo, b)?
+        .Ok((b, c))
+    } catch { bandage.audit.Bad { message } => .Err(message) }
+}
+
+priv fn touched_paths(change: bandage.audit.Change) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in change.added { out.insert(path.clone()) }
+    for (path, _) in change.before { out.insert(path.clone()) }
+    out
+}
+
+priv fn read(project: Opened, groups: Vec<bandage.rules.Group>) -> bandage.project.Project needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    provide { bandage.source.OnDisk(project.root.clone()) } {
+        try { bandage.project.build(project.source, project.config, groups)? } catch { bandage.project.Bad { message } => fail Stop { message } }
+    }
+}
+
+/// Keeps the findings with any place under `part`.
+priv fn narrow(part: str, mut report: bandage.check.Report) {
+    if part == "" { return }
+    let kept: Vec<bandage.finding.Finding> = []
+    for f in report.findings {
+        let is_here = is_under(f.path, part) || (f.rule is .CodeDuplication && for x in f.related { if is_under(x.path, part) { break true } } else { false })
+        if is_here { kept.push(f.clone()) }
+    }
+    report.findings = kept
+}
+
+priv fn is_under(path: str, part: str) -> bool { path == part || path.starts_with("$part/") }
+
+priv fn finish(r: bandage.report.Run, common: Common) -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let color = common.format is .Human && is_colored(common.color)
+    let code = write(bandage.report.render(r, common.format, common.top, color))
+    if code != 0 { return code }
+    let is_failed = match common.fail_on {
+        .Never => false
+        .Warn => r.over is .Some(_) || r.report.findings.len() > 0
+        .Error => r.over is .Some(_) || r.count(.Error) > 0
+    }
+    if is_failed { 1 } else { 0 }
+}
+
+/// `ColorMode.is_enabled` would need the FFI capability for the same answer.
+priv fn is_colored(mode: std.sys.ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    match mode {
+        .Always => true
+        .Never => false
+        .Auto => std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None && std.sys.Env.var_non_empty("TERM") != .Some("dumb")
+    }
+}
+
+priv fn read_baseline(file: str) -> bandage.baseline.Known needs { std.sys.Fs } fails { Stop } {
+    try { bandage.baseline.parse(std.sys.Fs.read_text(file)?)? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "$file: $kind" }
+        std.Malformed { .. } => fail Stop { message: "$file: not UTF-8" }
+        bandage.baseline.Bad { message } => fail Stop { message: "$file: $message" }
+    }
+}
+
+priv fn write_file(file: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.write_atomic(file, text)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "$file: $kind" } }
+}
+
+priv fn explain(rule: Option<str>) -> u8 needs { std.sys.Stdio } fails { Stop } {
+    let .Some(code) = rule else {
+        let out = std.text.Builder.new()
+        for info in bandage.rules.TABLE { out.push_str("${info.code}${std.text.repeat(" ", 28 - info.code.len())}${info.default.word()}${std.text.repeat(" ", 7 - info.default.word().len())}${info.finds}\n") }
+        return write(out.finish())
+    }
+    let .Some(found) = bandage.rules.find(code) else { fail Stop { message: "no rule is called `$code`; `bandage explain` lists them" } }
+    let info = found.info()
+    write("""
+        ${info.code} (${info.group.title()}, ${info.default.word()} by default)
+
+        ${info.finds}
+        ${info.why}
+
+        Example:
+        ${indented(info.example)}
+
+        Known problems:
+            ${info.problems}
+
+        Fix:      ${info.fix}
+        Suppress: // bandage-ignore-next-line ${info.code} -- reason
+        Turn off: [rules] ${info.code} = "off" in bandage.toml
+
+        """)
+}
+
+priv fn indented(text: str) -> str { std.text.join(["    $line" for line in text.split("\n")], "\n") }
+
+priv fn init(path: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let (root, _, prefix) = locate(path)?
+    let file = std.path.join(root, bandage.source.CONFIG)
+    let is_there = try { std.sys.Fs.exists(file)? } catch { std.sys.IoError { kind, .. } => fail Stop { message: "$file: $kind" } }
+    if is_there { fail Stop { message: "$prefix${bandage.source.CONFIG} is already there" } }
+    write_file(file, bandage.init.text())?
+    write("wrote ${bandage.report.plain(prefix)}${bandage.source.CONFIG}\n")
+}

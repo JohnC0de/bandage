@@ -1,0 +1,10 @@
+namespace bandage.rules
+
+test "the table is in the order of the enum, with one code for each rule" {
+    let codes: Set<str> = Set.new()
+    for i in 0..COUNT {
+        assert TABLE[i].rule.index() == i && codes.insert(TABLE[i].code.clone())
+        assert find(TABLE[i].code) == .Some(TABLE[i].rule)
+    }
+    assert find("nope") is .None
+}

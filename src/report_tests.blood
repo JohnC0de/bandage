@@ -1,0 +1,68 @@
+namespace bandage.report
+
+fn sample() -> Run {
+    let copies: Vec<bandage.finding.Place> = [bandage.finding.Place { path: "a b.blood", line: 1, end_line: 9, note: "copy" }, bandage.finding.Place { path: "c.blood", line: 5, end_line: 13, note: "copy" }]
+    let findings: Vec<bandage.finding.Finding> = [
+        bandage.finding.Finding { rule: .UnusedFunction, severity: .Error, path: "a b.blood", line: 3, end_line: 4, name: "app.f", message: "nothing uses this function", weight: 1, was: 0, related: [] }
+        bandage.finding.Finding { rule: .CodeDuplication, severity: .Warn, path: "a b.blood", line: 1, end_line: 9, name: "dup:00", message: "9 repeated lines (60 tokens)", weight: 2, was: 0, related: copies }
+        bandage.finding.Finding { rule: .HighComplexity, severity: .Warn, path: "c.blood", line: 5, end_line: 13, name: "app.g", message: "cognitive complexity 40, over the limit of 25", weight: 40, was: 30, related: [] }
+    ]
+    let report = bandage.check.Report { files: 2, lines: 20, findings, suppressed: 1, complex: .None, duplication: .Some(bandage.dupes.Stats { lines: 20, duplicated: 18 }), notes: [] }
+    Run { command: "check", prefix: "sub/", report, known: bandage.baseline.Tally { hidden: 0, gone: 0 }, base: .None, over: .None }
+}
+
+test "compact has one line for each finding" {
+    std.test.assert_eq_str("compact", render(sample(), .Compact, 20, false), """
+        sub/a b.blood:3: error unused-function: `app.f`: nothing uses this function
+        sub/a b.blood:1: warn code-duplication: 9 repeated lines (60 tokens) in 2 places
+        sub/c.blood:5: warn high-complexity: `app.g`: cognitive complexity 40, over the limit of 25 (was 30)
+
+        """)
+}
+
+test "human groups by rule, lists the other copies, and says what was left out" {
+    let text = render(sample(), .Human, 20, false)
+    assert text.contains("error unused-function (1)") && text.contains("  sub/a b.blood:3  app.f\n")
+    assert text.contains("  sub/a b.blood:1-9  9 repeated lines (60 tokens) in 2 places\n    sub/c.blood:5-13\n")
+    assert text.ends_with("1 error, 2 warnings in 2 files\n90.0% duplicated, 1 suppressed\n")
+    assert !text.contains("\u{1b}") && render(sample(), .Human, 20, true).contains("\u{1b}[31merror\u{1b}[0m")
+    let counted = sample()
+    counted.report.count_complex()
+    assert render(counted, .Human, 20, false).ends_with("1 error, 1 warning in 2 files\n90.0% duplicated, 1 suppressed\n1 function over the complexity limit; `bandage complexity` lists them\n")
+    let many = sample()
+    many.report.findings = [many.report.findings[0].clone() for _ in 0..5]
+    assert render(many, .Human, 2, false).contains("and 3 more; --top 0 shows all")
+    assert !render(many, .Human, 0, false).contains("more;")
+}
+
+test "json and sarif are single documents that agree with the report" {
+    let doc = std.json.Value.parse(render(sample(), .Json, 20, false))?
+    let findings = doc.get("findings")?
+    assert findings.len() == 3 && findings.at(0)?.get("id")?.as_str() == .Some("unused-function:a b.blood:app.f")
+    assert doc.get("root")?.as_str() == .Some("sub") && doc.get("summary")?.get("warnings")?.as_u64() == .Some(2)
+    let sarif = std.json.Value.parse(render(sample(), .Sarif, 20, false))?
+    let run = sarif.get("runs")?.at(0)?
+    assert run.get("results")?.len() == 3 && run.get("tool")?.get("driver")?.get("rules")?.len() == bandage.rules.COUNT
+    let place = run.get("results")?.at(0)?.get("locations")?.at(0)?.get("physicalLocation")?.get("artifactLocation")?
+    assert place.get("uri")?.as_str() == .Some("sub/a%20b.blood")
+}
+
+test "github escapes what its workflow commands would misread" {
+    let r = sample()
+    r.report.findings[0].path = "a,b:c.blood"
+    r.report.findings[0].message = "50% of\nit"
+    let first = render(r, .Github, 20, false).split("\n")[0].clone()
+    std.test.assert_eq_str("github", first, "::error file=sub/a%2Cb%3Ac.blood,line=3,endLine=4,title=bandage%3A unused-function::`app.f`: 50%25 of%0Ait")
+}
+
+test "no report lets a file name or a name in the code command the terminal" {
+    let nasty = "a\n::warning::x\u{1b}[31m\u{7f}\u{9b}\u{202e}"
+    assert plain(nasty) == "a\\n::warning::x\\x1b[31m\\x7f\\xc2\\x9b\\xe2\\x80\\xae" && plain("é \u{a0}→") == "é \u{a0}→"
+    let r = sample()
+    r.prefix = nasty.clone()
+    for f in mut r.report.findings { f.path = nasty.clone(); f.name = nasty.clone(); f.message = nasty.clone(); for x in mut f.related { x.path = nasty.clone(); x.note = nasty.clone() } }
+    let step = bandage.live.Step { new: r.report.findings.clone(), gone: r.report.findings.clone() }
+    for text in [render(r, .Human, 20, false), render(r, .Compact, 20, false), render(r, .Github, 20, false), bandage.report.human.step(r, [nasty], step, 20, 1, false)] {
+        assert !text.contains("\u{1b}") && !text.contains("\u{7f}") && !text.contains("\u{9b}") && !text.contains("\u{202e}") && !text.contains("\n::warning::x")
+    }
+}

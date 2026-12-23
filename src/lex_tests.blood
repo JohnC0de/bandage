@@ -1,0 +1,132 @@
+namespace bandage.lex
+
+priv fn words(src: str) -> str {
+    let names = Names.new()
+    let out = lex(src, mut names)
+    if out.fault is .Some(f) { return "fault ${f.line}: ${f.message}" }
+    std.text.join([names.text_of(t.sym).to_owned() for t in out.tokens], " ")
+}
+
+priv fn holes(src: str) -> str {
+    let names = Names.new()
+    let out = lex(src, mut names)
+    std.text.join([names.text_of(t.sym).to_owned() for t in out.hole_tokens], " ")
+}
+
+test "every named symbol has the spelling its constant claims" {
+    let names = Names.new()
+    assert names.len() == SEEDS
+    assert names.text_of(DOT) == "." && names.text_of(RBRACKET) == "]" && names.text_of(SHR) == ">>"
+    assert names.text_of(FAT_ARROW) == "=>" && names.text_of(AT) == "@"
+    assert names.text_of(OR) == "||" && names.text_of(PIPE) == "|"
+    assert names.text_of(NAMESPACE) == "namespace" && names.text_of(TEST) == "test" && names.text_of(WHILE) == "while"
+    assert names.text_of(IS) == "is" && names.text_of(CATCH) == "catch" && names.text_of(IMPL) == "impl"
+    assert names.text_of(BUNDLE) == "bundle" && names.text_of(PROP) == "prop" && names.text_of(PROVIDE) == "provide"
+    assert names.text_of(ENSURES) == "ensures" && names.text_of(DERIVE) == "derive" && names.text_of(REPR) == "repr"
+    assert names.text_of(MAIN) == "main" && names.text_of(D_SHOW) == "Show"
+    assert names.text_of(INTERIOR_MUT) == "interior_mut" && names.text_of(FINISH) == "finish"
+}
+
+test "words, numbers and punctuation" {
+    assert words("a.b(0..n) ?? 1.5e-3 + 0xFFu8") == "a . b ( 0 .. n ) ?? 1.5e-3 + 0xFFu8"
+    assert words("pair.0.1 r#fn x>>=y") == "pair . 0 . 1 fn x >> = y"
+}
+
+test "strings are one token and their holes are lexed aside" {
+    let src = r##"f("a $$x $name ${lib.go("in ${deep}")}", r#"${raw}"#, b"$no")"##
+    assert words(src) == r##"f ( "a $$x $name ${lib.go("in ${deep}")}" , r#"${raw}"# , b"$no" )"##
+    assert holes(src) == r##"name deep lib . go ( "in ${deep}" )"##
+}
+
+test "a hole knows the outermost string that holds it" {
+    let names = Names.new()
+    let out = lex(r##"x = "${"$inner"}""##, mut names)
+    assert out.holes.len() == 2
+    assert out.holes[0].owner == 2 && out.holes[1].owner == 2
+}
+
+test "chars, including quotes and escapes" {
+    assert words("['\\'', '\"', '\\\\', 'a']") == "[ '\\'' , '\"' , '\\\\' , 'a' ]"
+}
+
+test "lines and newline flags survive block strings and comments" {
+    let names = Names.new()
+    let out = lex("a // one\n/// two\nb = \"\"\"\n  text\n  \"\"\"\nc", mut names)
+    assert out.comments.len() == 2 && !out.comments[0].doc && out.comments[1].doc
+    assert out.tokens[1].line() == 3 && out.tokens[1].newline() && !out.tokens[2].newline()
+    let last = out.tokens[out.tokens.len() - 1]
+    assert last.line() == 6 && last.newline()
+}
+
+test "faults name the line" {
+    assert words("a\n(b") == "fault 2: unclosed bracket"
+    assert words("a\n}") == "fault 2: closing bracket with nothing open"
+    assert words("(\n]") == "fault 1: unclosed bracket"
+    assert words("x \"abc") == "fault 1: unclosed string"
+}
+
+test "partners point at each other" {
+    let names = Names.new()
+    let out = lex("f(a, [b])", mut names)
+    assert out.partner[1] == 7 && out.partner[7] == 1 && out.partner[4] == 6 && out.partner[2] == 2
+}
+
+test "shallow lex skips valid brace bodies and matches faults" {
+    let ok = r##"fn f() {
+  let s = "a ${g(r#"}"#)}"
+  let c = '}'
+  // }
+  let x = r#type
+}
+fn g() {}
+"##
+    let n1 = Names.new()
+    let full = lex_keeping(ok, mut n1, .Keywords)
+    let n2 = Names.new()
+    let sh = lex_shallow(ok, mut n2)
+    assert sh.fault is .None && sh.lines == full.lines && sh.tokens.len() < full.tokens.len()
+    for bad in ["fn f() {\n  (\n}\n", "fn f() { \"unclosed }", "fn f() { ` }"] {
+        let a = lex_keeping(bad, mut Names.new(), .Keywords)
+        let b = lex_shallow(bad, mut Names.new())
+        assert a.lines == b.lines && a.fault is .Some(fa) && b.fault is .Some(fb) && fa.line == fb.line && fa.message == fb.message
+    }
+}
+
+/// Every token of `src` with its line, and the turns as the tokens alone tell them.
+priv fn placed(src: str) -> str {
+    let names = Names.new()
+    let out = lex(src, mut names)
+    let line: u32 = 0
+    let turns: Vec<Turn> = []
+    for i in 0..out.tokens.len() {
+        let t = out.tokens[i]
+        if t.line() != line { turns.push(Turn { at: i.to_u32(), bits: (t.line() << 1) | (if t.newline() { 1 } else { 0 }) }) }
+        line = t.line()
+    }
+    assert turns.len() == out.turns.len() && out.fault is .None
+    for i in 0..turns.len() { assert turns[i].at == out.turns[i].at && turns[i].bits == out.turns[i].bits }
+    let tokens = std.text.join(["${names.text_of(t.sym)}:${t.line()}:${t.newline()}" for t in out.tokens], " ")
+    "$tokens of ${out.lines}"
+}
+
+test "a token is the same wherever the 64 bytes that are read at once end" {
+    let long = "w".repeat(150)
+    let src = "fn alpha_beta_gamma(a: u8) => r#in == 0..12 { // to the end\r\n\n  // more\n\tx.$long(b\"q\", \"\"\"\n two\n\"\"\") é9 \"\n\" \"$${a + 1}\"\n}"
+    let alone = placed(src)
+    for pad in 1..140 { assert placed("${" ".repeat(pad)}$src") == alone }
+    for pad in 1..140 { assert placed("$src${" ".repeat(pad)}") == alone }
+}
+
+test "blanks and comments at the end belong to no token" {
+    assert placed("") == " of 1" && placed("\n\n") == " of 3"
+    assert placed("a\n// b\n\n") == "a:1:true of 4"
+    assert placed("${"\n".repeat(200)}a") == "a:201:true of 201"
+}
+
+test "symbols taken from tokens keep both halves" {
+    let syms: [u32; 3] = [5, 65_535, 70_000]
+    let tokens = [Token { sym, bits: 0 } for sym in syms]
+    let s = bandage.symbols.Symbols.of(tokens, 70_001)
+    assert s.len() == 3 && s.at(0) == 5 && s.at(1) == 65_535 && s.at(2) == 70_000
+    assert bandage.symbols.Symbols.of([tokens[0], tokens[1]], 65_536).at(1) == 65_535
+}

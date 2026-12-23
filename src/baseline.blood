@@ -1,0 +1,100 @@
+/// Findings accepted earlier, by id and weight. An audit uses the same comparison, with the findings
+/// of the older version as its baseline.
+namespace bandage.baseline
+
+pub struct Known { priv weight: Map<str, u32> }
+
+pub struct Bad { pub message: str }
+
+/// What a comparison let through: findings already known, and known ones that are gone.
+@derive(Copy)
+pub struct Tally { pub hidden: u32, pub gone: u32 }
+
+/// Two findings with one id count together.
+pub fn of(findings: Vec<bandage.finding.Finding>) -> Known {
+    let k = Known { weight: Map.new() }
+    for f in findings {
+        let id = f.id()
+        let before = k.weight.lookup(id) ?? 0
+        k.weight.insert(id, before + f.weight)
+    }
+    k
+}
+
+/// Known under another id: an audit follows a definition whose file was renamed.
+pub fn Known.rename(mut k: Known, from: str, to: str) {
+    if k.weight.lookup(from) is .Some(w) {
+        let _ = k.weight.remove(from)
+        k.weight.insert(to.clone(), w)
+    }
+}
+
+pub fn Known.accept(mut k: Known, f: bandage.finding.Finding) { k.weight.insert(f.id(), f.weight) }
+
+pub fn Known.has(k: Known, id: str) -> bool { k.weight.lookup(id) is .Some(_) }
+
+pub fn render(findings: Vec<bandage.finding.Finding>) -> str {
+    let k = of(findings)
+    let ids = k.weight.keys()
+    ids.sort()
+    let out = std.text.Builder.new()
+    out.push_str("{\n  \"tool\": \"bandage\",\n  \"version\": 1,\n  \"findings\": {")
+    for i in 0..ids.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        out.push_str(std.json.encode(ids[i]))
+        out.push_str(": ${k.weight.lookup(ids[i]) ?? 1}")
+    }
+    out.push_str(if ids.len() == 0 { "}\n}\n" } else { "\n  }\n}\n" })
+    out.finish()
+}
+
+pub fn parse(text: str) -> Known fails { Bad } {
+    let doc = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Bad { message: "not JSON" } }
+    if !(doc.get_view("version") is .Some(v) && v.as_u64() is .Some(1)) { fail Bad { message: "not a version 1 bandage baseline" } }
+    let .Some(.Object { keys, values }) = doc.get_view("findings") else { fail Bad { message: "`findings` is missing" } }
+    let k = Known { weight: Map.new() }
+    for i in 0..keys.len() {
+        let .Some(weight) = values[i].as_u64() else { fail Bad { message: "\"${keys[i]}\": expected a whole number" } }
+        k.weight.insert(keys[i].clone(), std.num.min(weight, 1_000_000_000).to_u32())
+    }
+    k
+}
+
+/// Removes the findings already known, unless they have grown. Only the rules that ran can tell
+/// that a known finding is gone.
+pub fn apply(k: Known, ran: Vec<bandage.rules.Group>, mut findings: Vec<bandage.finding.Finding>) -> Tally {
+    let now = of(findings)
+    let hidden: u32 = 0
+    let kept: Vec<bandage.finding.Finding> = []
+    let all = std.mem.replace(mut findings, [])
+    for f in move all {
+        let id = f.id()
+        match k.weight.lookup(id) {
+            .Some(was) => {
+                let is = now.weight.lookup(id) ?? 0
+                if is <= was { hidden += 1; continue }
+                let grown = move f
+                grown.was = was
+                kept.push(move grown)
+            }
+            .None => kept.push(f)
+        }
+    }
+    findings = move kept
+    let gone: u32 = 0
+    for id in k.weight.keys_view() {
+        if now.has(id) { continue }
+        let rule = if id.starts_with("dup:") { Option.Some(bandage.rules.Rule.CodeDuplication) } else { bandage.rules.find(before_colon(id)) }
+        let judged = match rule {
+            .Some(r) => { let group = r.info().group; group is .Meta || ran.contains(group) }
+            .None => true
+        }
+        if judged { gone += 1 }
+    }
+    Tally { hidden, gone }
+}
+
+priv fn before_colon(id: str) -> str {
+    for i in 0..id.len() { if id.byte(i) == ':' { return id[0..i] } }
+    id.clone()
+}

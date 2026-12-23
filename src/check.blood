@@ -1,0 +1,165 @@
+/// Runs the chosen analyses over a project and gathers one report.
+namespace bandage.check
+
+pub const EVERYTHING: [bandage.rules.Group; 4] = [.Dead, .Architecture, .Duplication, .Complexity]
+
+pub struct Report {
+    pub files: u32
+    pub lines: u64
+    /// In report order.
+    pub findings: Vec<bandage.finding.Finding>
+    pub suppressed: u32
+    /// Functions over the complexity limit that `count_complex` took out of `findings`.
+    pub complex: Option<u32>
+    pub duplication: Option<bandage.dupes.Stats>
+    /// Settings that match nothing in the project.
+    pub notes: Vec<str>
+}
+
+pub fn run(p: bandage.project.Project) -> Report needs { std.tasks.Tasks } {
+    let sink = bandage.finding.Sink.new(p.config)
+    let lines: u64 = 0
+    for f in p.files {
+        lines += f.lines.to_u64()
+        if f.ignored { continue }
+        if f.fault is .Some(x) { sink.add(.ParseError, f.path, x.line, x.line, f.path, x.message) }
+    }
+    // Neither half needs the other, and each has findings of rules the other never reports. The last runs on this
+    // thread, which has memory ready for the graph.
+    let ((duplication, copies), (used, notes)) = all { copy_rules(p), graph_rules(p) }
+    sink.out.append_move(move used)
+    sink.out.append_move(move copies)
+    let suppressed = bandage.suppress.apply(p, mut sink)
+    bandage.finding.sort(mut sink.out)
+    let findings = std.mem.replace(mut sink.out, [])
+    Report { files: p.files.len().to_u32(), lines, findings, suppressed, complex: .None, duplication, notes }
+}
+
+/// Leaves only the number of `high-complexity` warnings. A large project has thousands, which would bury
+/// everything else in a report on all rules. Where the config makes them errors they stay.
+pub fn Report.count_complex(mut r: Report) {
+    let kept: Vec<bandage.finding.Finding> = []
+    let count: u32 = 0
+    for f in std.mem.replace(mut r.findings, []) {
+        if f.rule is .HighComplexity && f.severity is .Warn { count += 1 } else { kept.push(f.clone()) }
+    }
+    r.findings = kept
+    r.complex = .Some(count)
+}
+
+/// The findings of every analysis that asks who uses what, and the settings that match nothing.
+priv fn graph_rules(p: bandage.project.Project) -> (Vec<bandage.finding.Finding>, Vec<str>) needs { std.tasks.Tasks } {
+    let config: view bandage.config.Config = p.config
+    let dead = p.groups.contains(.Dead)
+    let arch = p.groups.contains(.Architecture)
+    if !dead && !arch { return (hard_functions(p), []) }
+    let g = bandage.graph.build(p)
+    let (found, unlisted, cycles, hard) = all {
+        found_by(config, dead, { mut sink =>
+            let r = bandage.reach.run(p, g, config)
+            bandage.dead.check(p, g, r, config, mut sink)
+        })
+        found_by(config, dead, { mut sink => bandage.deps.check(p, g, config, mut sink) })
+        found_by(config, arch, { mut sink => bandage.arch.check(p, g, config, mut sink) })
+        hard_functions(p)
+    }
+    found.append_move(move unlisted)
+    found.append_move(move cycles)
+    found.append_move(move hard)
+    (found, unmatched(p, g, config))
+}
+
+priv fn hard_functions(p: bandage.project.Project) -> Vec<bandage.finding.Finding> {
+    found_by(p.config, p.groups.contains(.Complexity), { mut sink =>
+        for f in p.files {
+            for h in f.hard {
+                let message = "cognitive complexity ${h.score}, over the limit of ${p.config.max_complexity.to_u64()}"
+                sink.add_with(.HighComplexity, f.path, h.line, h.end_line, h.name, message, h.score, [])
+            }
+        }
+    })
+}
+
+/// What `analysis` reports, when it was asked for.
+priv fn found_by(config: bandage.config.Config, asked: bool, analysis: |mut bandage.finding.Sink| -> ()) -> Vec<bandage.finding.Finding> {
+    let sink = bandage.finding.Sink.new(config)
+    if asked { analysis(mut sink) }
+    std.mem.take(mut sink.out)
+}
+
+priv fn copy_rules(p: bandage.project.Project) -> (Option<bandage.dupes.Stats>, Vec<bandage.finding.Finding>) needs { std.tasks.Tasks } {
+    if !p.groups.contains(.Duplication) { return (.None, []) }
+    let sink = bandage.finding.Sink.new(p.config)
+    let stats = bandage.dupes.check(p, mut sink)
+    (.Some(stats), std.mem.take(mut sink.out))
+}
+
+/// A setting that names nothing guards nothing, and is most likely a typo.
+priv fn unmatched(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in config.public_packages { if p.package(name) is .None { out.push("public_packages: no package is called `$name`") } }
+    if config.layers.len() + config.boundaries.len() > 0 { out.append_move(unmatched_spaces(p, g, config)) }
+    for glob in config.ignore { if !matches_file(p, glob) { out.push("ignore: `$glob` matches no file") } }
+    for name in config.ignore_dependencies {
+        if p.package(name) is .None && !is_dep(p, name) { out.push("ignore_dependencies: no package depends on `$name`") }
+    }
+    out
+}
+
+priv fn unmatched_spaces(p: bandage.project.Project, g: bandage.graph.Graph, config: bandage.config.Config) -> Vec<str> {
+    let out: Vec<str> = []
+    let spaces: Set<str> = Set.new()
+    for f in p.files {
+        for path in f.parsed.namespaces { spaces.insert(std.text.join([p.names.text_of(s).to_owned() for s in path], ".")) }
+    }
+    for name in config.layers { if !is_declared(spaces, name) { out.push("layers: nothing is in namespace `$name`") } }
+    for b in config.boundaries { out.append_move(unmatched_names(p, g, spaces, b)) }
+    out
+}
+
+priv fn matches_file(p: bandage.project.Project, glob: str) -> bool {
+    for f in p.files { if bandage.glob.path(glob, f.path) { return true } }
+    false
+}
+
+priv fn is_dep(p: bandage.project.Project, name: str) -> bool {
+    for k in p.packages { if bandage.deps.lists(k.manifest.deps, name) || bandage.deps.lists(k.manifest.test_deps, name) { return true } }
+    false
+}
+
+priv fn unmatched_names(p: bandage.project.Project, g: bandage.graph.Graph, spaces: Set<str>, b: bandage.config.Boundary) -> Vec<str> {
+    let out: Vec<str> = []
+    let users = b.only_from.clone()
+    if b.from != "" { users.push(b.from.clone()) }
+    for name in users { if !is_declared(spaces, name) { out.push("boundary: nothing is in namespace `$name`") } }
+    for name in guarded(b) { if !is_known(p, g, name) { out.push("boundary: nothing is called `$name`") } }
+    out
+}
+
+/// What the boundary says may or may not be used.
+priv fn guarded(b: bandage.config.Boundary) -> Vec<str> {
+    let out = b.deny.clone()
+    if b.allow is .Some(names) { out.append_move(names.clone()) }
+    if b.to != "" { out.push(b.to.clone()) }
+    out
+}
+
+/// Whether `name` is a package, namespace or definition here, or starts like `std` or an outside package, whose
+/// names cannot be checked.
+priv fn is_known(p: bandage.project.Project, g: bandage.graph.Graph, name: str) -> bool {
+    let words = name.split(".")
+    if words[0] == "std" || p.package(name) is .Some(_) { return true }
+    for k in 0..p.packages.len() { if bandage.arch.outside_dep(p, k.to_u32(), words[0]) is .Some(_) { return true } }
+    let at: u32 = 0
+    for word in words {
+        let .Some(sym) = p.names.find(word) else { return false }
+        let .Some(next) = g.trie.find(at, sym) else { return false }
+        at = next
+    }
+    true
+}
+
+priv fn is_declared(spaces: Set<str>, name: str) -> bool {
+    for s in spaces.items_view() { if bandage.arch.within(s, name) { return true } }
+    false
+}

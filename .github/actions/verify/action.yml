@@ -1,0 +1,49 @@
+name: Build and test
+description: Install Blood, check and test the code, and leave a release build in ./bandage
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang and lld
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -yq --no-install-recommends clang lld
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        BLOOD_VERSION=$(sed -n 's/^    toolchain: "\(.*\)"$/\1/p' package.blood)
+        export BLOOD_VERSION
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Fetch packages
+      shell: bash
+      run: blood pkg fetch
+
+    - name: Check
+      shell: bash
+      run: blood check
+
+    - name: Lint
+      shell: bash
+      run: blood lint
+
+    - name: Test
+      shell: bash
+      run: blood test
+
+    - name: Build
+      shell: bash
+      run: blood build --release
+
+    - name: Test the binary
+      shell: bash
+      run: tools/cli-test
+
+    - name: Run bandage on itself
+      shell: bash
+      run: ./bandage --format github --fail-on warn

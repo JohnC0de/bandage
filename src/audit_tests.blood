@@ -1,0 +1,258 @@
+namespace bandage.audit
+
+const MANIFEST: str = "Package { name: \"app\", entry: \"app.main\" }"
+
+fn findings(source: bandage.source.Source) -> Vec<bandage.finding.Finding> needs { bandage.source.Files } fails { bandage.project.Bad } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let config = bandage.config.Config.new()
+        let everything = bandage.check.EVERYTHING.to_vec()
+        bandage.check.run(bandage.project.build(source, config, everything)?).findings
+    }
+}
+
+/// What an audit reports for `now`, given how it differs from the base.
+fn worse(now: Vec<(str, str)>, change: Change) -> str fails { bandage.project.Bad } {
+    let source = bandage.source.of(now)
+    let (newer, k) = provide { bandage.source.Held(now.clone()) } {
+        let newer = findings(source)?
+        let older = provide { bandage.source.Swapped(texts_before(change)) } { findings(before(source, change))? }
+        let k = known(older, newer, source, change)
+        (newer, k)
+    }
+    let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
+    std.text.join([f.id() for f in newer], "\n")
+}
+
+test "git's listings are read as paths to drop and paths to restore" {
+    let (added, restored) = parse_changes("M\0a b.blood\0A\0new.blood\0D\0old.blood\0", "x.blood\0")
+    assert added == ["new.blood", "x.blood"] && restored == ["a b.blood", "old.blood"]
+    let (none, nothing) = parse_changes("", "")
+    assert none.len() == 0 && nothing.len() == 0
+}
+
+test "the texts of several files are read from one answer of git" {
+    let id = "0000000000000000000000000000000000000001"
+    assert parse_objects(std.bytes.of_str("$id blob 5\nhello\n$id blob 0\n\n$id blob 4\na\nb\n\n").view_of(), 3) == .Some(["hello", "", "a\nb\n"])
+    assert parse_objects(std.bytes.of_str("$id blob 5\nhello\nHEAD:./gone.blood missing\n").view_of(), 2) is .None
+    assert parse_objects(std.bytes.of_str("$id tree 5\nhello\n").view_of(), 1) is .None
+    assert parse_objects(std.bytes.of_str("$id blob 9\nhi\n").view_of(), 1) is .None
+    assert parse_objects(std.bytes.of_str("$id blob 2\nhi").view_of(), 1) is .None
+    assert parse_objects(std.bytes.of_str("").view_of(), 1) is .None
+}
+
+test "deleting the last caller makes a function in another file a new finding" {
+    let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", "namespace app\npub fn main() { app.b.live() }"), ("b.blood", "namespace app.b\npub fn live() {}\npub fn go() {}\nfn old() {}")]
+    let was = "namespace app\npub fn main() { app.b.live(); app.b.go() }"
+    std.test.assert_eq_str("caller gone", worse(now, Change { added: [], before: [("main.blood", was)] })?, "unused-function:b.blood:app.b.go")
+}
+
+test "new files, restored files and hidden files" {
+    let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", "namespace app\npub fn main() {}"), ("new.blood", "namespace app.new\nfn spare() {}")]
+    let source = before(bandage.source.of(now), Change { added: ["new.blood"], before: [("gone.blood", "namespace app.gone"), (".x/y.blood", "")] })
+    assert source.paths == ["gone.blood", "main.blood", "package.blood"]
+    std.test.assert_eq_str("new", worse(now, Change { added: ["new.blood"], before: [] })?, "unused-function:new.blood:app.new.spare")
+}
+
+test "moving a definition to another file does not make its finding new" {
+    let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", "namespace app\npub fn main() { live() }"), ("b.blood", "namespace app\nfn live() {}\nfn old() {}\nfn fresh() {}")]
+    let change = Change { added: ["b.blood"], before: [("a.blood", "namespace app\nfn live() {}\nfn old() {}")] }
+    std.test.assert_eq_str("moved", worse(now, change)?, "unused-function:b.blood:app.fresh")
+}
+
+fn dead(a: str, b: str) -> str { "namespace x.$a\nfn $a() {}\nfn $b() {}\n" }
+
+fn with(name: str, deps: str) -> str { "Package { name: \"$name\", entry: \"$name.main\", deps: [$deps] }" }
+
+test "a like finding that is gone elsewhere does not hide a new one" {
+    let main = "namespace app\npub fn main() {}"
+    let now: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("b/help.blood", dead("c", "d"))]
+    std.test.assert_eq_str("other code", worse(now, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] })?, "unused-file:b/help.blood:b/help.blood")
+    let same: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("b/help.blood", "${dead("a", "b")}fn c() {}\n")]
+    std.test.assert_eq_str("same code", worse(same, Change { added: ["b/help.blood"], before: [("a/help.blood", dead("a", "b"))] })?, "")
+    let named: Vec<(str, str)> = [("package.blood", MANIFEST), ("main.blood", main.clone()), ("aid.blood", dead("a", "b"))]
+    std.test.assert_eq_str("same text", worse(named, Change { added: ["aid.blood"], before: [("help.blood", dead("a", "b"))] })?, "")
+}
+
+test "a dependency that moves from one manifest to another is new there" {
+    let toml = "Dep { name: \"toml\", source: .Blood }"
+    let now: Vec<(str, str)> = [("workspace.blood", "Workspace { members: [\"a\", \"b\"] }"), ("a/package.blood", with("a", "")), ("a/m.blood", "namespace a\npub fn main() {}"), ("b/package.blood", with("b", toml)), ("b/m.blood", "namespace b\npub fn main() {}")]
+    std.test.assert_eq_str("moved", worse(now, Change { added: [], before: [("a/package.blood", with("a", toml)), ("b/package.blood", with("b", ""))] })?, "unused-dependency:b/package.blood:toml")
+}
+
+const BODY: str = "let a = x + 1\nlet b = a * 2\nlet c = b - x\nlet d = c / 3 + a\nlet e = d * b + c - a\nlet f = e + d * c - b\nlet g = f * e - d + c\nlet h = g + f * a - x\nlet i = h * g - f + e\nlet j = i + h * b - a\nlet k = j - i + c * d\n"
+
+fn copies(names: Vec<str>, body: str) -> str {
+    let calls = std.text.join(["let _ = $n(1)" for n in names], "\n")
+    "namespace app\npub fn main() {\n$calls\n}\n${std.text.join(["fn $n(x: u32) -> u32 {\n${body}k\n}\n" for n in names], "")}"
+}
+
+fn clones_after(now: str, was: str) -> u64 fails { bandage.project.Bad } {
+    worse([("package.blood", MANIFEST), ("main.blood", now.clone())], Change { added: [], before: [("main.blood", was.clone())] })?.split("dup:").len() - 1
+}
+
+test "a clone is new only when there are more copies of it" {
+    let two = copies(["one", "two"], BODY)
+    assert clones_after(two, copies(["one"], BODY))? == 1
+    // Cut a line out of one copy: what is left of the clone is old.
+    let cut = "${copies(["one"], BODY)}fn two(x: u32) -> u32 {\n${BODY.replace("let c = b - x\n", "let c = 7 + b\n")}k\n}\n"
+    assert clones_after(cut, two)? == 0
+    // Edit both copies alike.
+    assert clones_after(copies(["one", "two"], BODY.replace("let k = j - i", "let k = 9 - i")), two)? == 0
+    // A third copy, though the text is old.
+    assert clones_after(copies(["one", "two", "three"], BODY), two)? == 1
+}
+
+/// Checks that single-read `read_raw` + `finish_pair` + `swap_to` matches two independent builds
+/// on both `now` and `old`, as well as the final audit findings.
+fn assert_pair_matches_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.config.Config) needs { std.test.Asserts } fails { bandage.project.Bad } {
+    let (got, want) = pair_and_two_builds(now, change, config)?
+    std.test.assert_eq_str("audit", got, want)
+}
+
+/// What an audit finds on both sides and in the end, reading the project once, and what two builds give.
+fn pair_and_two_builds(now: Vec<(str, str)>, change: Change, config: bandage.config.Config) -> (str, str) fails { bandage.project.Bad } {
+    let groups = bandage.check.EVERYTHING.to_vec()
+    let now_src = bandage.source.of(now)
+    let old_src = before(now_src, change)
+    let touched: Set<str> = Set.new()
+    for p in change.added { touched.insert(p.clone()) }
+    for (p, _) in change.before { touched.insert(p.clone()) }
+    provide { bandage.source.Held(now.clone()), std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let p_now = bandage.project.build(now_src, config, groups)?
+        let now_ref = bandage.check.run(p_now)
+        let old_ref: Option<bandage.check.Report> = provide { bandage.source.Swapped(texts_before(change)) } {
+            try { .Some(bandage.check.run(bandage.project.build(old_src, config, groups)?)) } catch { bandage.project.Bad { .. } => .None }
+        }
+        let raw = bandage.project.read_raw(now_src, config, groups)?
+        let incomplete = p_now.incomplete
+        let (p, delta) = bandage.project.finish_pair(move raw, now_src, old_src, move touched, texts_before(change))
+        let now_got = bandage.check.run(p)
+        let got_incomplete = p.incomplete
+        let old_got: Option<bandage.check.Report> = match move delta {
+            .Some(d) => {
+                p.swap_to(move d)
+                .Some(bandage.check.run(p))
+            }
+            .None => .None
+        }
+        ("${got_incomplete} ${sides(move now_got, move old_got, now_src, change)}", "$incomplete ${sides(move now_ref, move old_ref, now_src, change)}")
+    }
+}
+
+fn sides(move now: bandage.check.Report, move old: Option<bandage.check.Report>, now_src: bandage.source.Source, change: Change) -> str needs { bandage.source.Files } {
+    let newer = now.findings.clone()
+    let k = known(match old { .Some(r) => r.findings.clone(), .None => [] }, newer, now_src, change)
+    let _ = bandage.baseline.apply(k, bandage.check.EVERYTHING.to_vec(), mut newer)
+    let before = match move old { .Some(r) => bandage.world.told(move r), .None => "none" }
+    "now ${bandage.world.told(move now)}\nbefore $before\nnew ${std.text.join([f.id() for f in newer], "\n")}"
+}
+
+test "one read gives what two builds give, however the project changed" {
+    bandage.world.hold(verify.check(.{ name: "pair", trials: 1500, shrink_replays: 2000 }) { mut t =>
+        let now = bandage.world.draw_files(mut t)
+        let change = Change { added: [], before: [] }
+        for path in bandage.world.PATHS {
+            let is_there = for (p, _) in now { if p == path { break true } } else { false }
+            match t.pick(4) {
+                0 => { if is_there { change.added.push(path.clone()) } }
+                1 => change.before.push((path.clone(), bandage.world.draw_text(mut t, path)))
+                _ => {}
+            }
+        }
+        let config = bandage.config.parse(bandage.world.draw_config(mut t)) ?? bandage.config.Config.new()
+        t.show("now", ["$path: $text" for (path, text) in now])
+        t.show("added", change.added)
+        t.show("before", ["$path: $text" for (path, text) in change.before])
+        let (got, want) = pair_and_two_builds(now, change, config) ?? ("", "")
+        t.show("got", got)
+        t.show("want", want)
+        if want == "" { t.reject() }
+        got == want
+    })
+}
+
+test "single-read pair matches two builds across batches for added, deleted, moved and changed files" {
+    let now: Vec<(str, str)> = [("package.blood", MANIFEST)]
+    let calls: Vec<str> = []
+    for i in 0..45 {
+        let name = if i < 10 { "f0$i" } else { "f$i" }
+        calls.push("app.$name.live()")
+        now.push(("$name.blood", "namespace app.$name\npub fn live() {}\nfn old_$name() {}\n"))
+    }
+    now.push(("main.blood", "namespace app\npub fn main() {\n${std.text.join(calls, "\n")}\napp.moved.keep()\n}\n"))
+    now.push(("added.blood", "namespace app.added\nfn brand_new() {}\n"))
+    now.push(("moved_to.blood", "namespace app.moved\npub fn keep() {}\nfn carried() {}\n"))
+    let change = Change {
+        added: ["added.blood", "moved_to.blood"],
+        before: [
+            ("f03.blood", "namespace app.f03\npub fn live() {}\npub fn dropped_call() {}\n"),
+            ("f42.blood", "namespace app.f42\npub fn live() {}\n"),
+            ("gone.blood", "namespace app.gone\nfn was_dead() {}\n"),
+            ("moved_from.blood", "namespace app.moved\npub fn keep() {}\nfn carried() {}\n")
+        ]
+    }
+    assert_pair_matches_two_builds(now, change, bandage.config.Config.new())?
+}
+
+test "single-read pair matches two builds when manifests change metadata, layout or vanish" {
+    let base_files: Vec<(str, str)> = [
+        ("package.blood", "Package { name: \"app\", entry: \"app.main\" }"),
+        ("main.blood", "namespace app\npub fn main() { app.a.live() }"),
+        ("a.blood", "namespace app.a\npub fn live() {}\nfn dead_a() {}"),
+        ("b.blood", "namespace app.b\nfn dead_b() {}")
+    ]
+    // Metadata-only manifest change (different entry): reuses unchanged files (`same_layout == true`).
+    assert_pair_matches_two_builds(
+        base_files,
+        Change { added: [], before: [("package.blood", "Package { name: \"app\", entry: \"app.other\" }")] },
+        bandage.config.Config.new()
+    )?
+    // Layout-changing manifest (`unloaded` changed): falls back cleanly (`same_layout == false`).
+    assert_pair_matches_two_builds(
+        base_files,
+        Change { added: [], before: [("package.blood", "Package { name: \"app\", entry: \"app.main\", unloaded: [\"b.blood\"] }")] },
+        bandage.config.Config.new()
+    )?
+    // Manifest added in this change (before was not a project -> Delta.None).
+    assert_pair_matches_two_builds(
+        base_files,
+        Change { added: ["package.blood"], before: [] },
+        bandage.config.Config.new()
+    )?
+    // Nested package.blood added in this change (changes file ownership -> `same_layout == false`).
+    let nested: Vec<(str, str)> = [
+        ("package.blood", MANIFEST),
+        ("main.blood", "namespace app\npub fn main() {}"),
+        ("sub/package.blood", "Package { name: \"sub\" }"),
+        ("sub/x.blood", "namespace sub\nfn dead_sub() {}")
+    ]
+    assert_pair_matches_two_builds(nested, Change { added: ["sub/package.blood"], before: [] }, bandage.config.Config.new())?
+}
+
+test "single-read pair respects config changes consistently on both sides" {
+    let now: Vec<(str, str)> = [
+        ("package.blood", MANIFEST),
+        ("main.blood", copies(["one", "two"], BODY)),
+        ("gen.blood", "namespace app.gen\nfn dead_gen() {}\n")
+    ]
+    let change = Change { added: [], before: [("main.blood", copies(["one"], BODY))] }
+    let cfg = bandage.config.parse("ignore = [\"gen.blood\"]\n[duplication]\nmin_tokens = 20\nmin_lines = 3\n")?
+    assert_pair_matches_two_builds(now, change, cfg)?
+}
+
+test "git's answer gives every text whole, and one that is cut short gives none" {
+    verify.property(.{ name: "objects", trials: 400 }) { mut t =>
+        let texts = t.vec<str>(5) { mut t => if t.bool() { t.utf8(12) } else { ["", "\n", "\n\n", "x blob 3\nabc\n", "a\r\n"][t.pick(5)].clone() } }
+        let answer = std.bytes.Bytes.new()
+        for text in texts { answer.push_str("0123456789abcdef blob ${text.len()}\n$text\n") }
+        let all: [u8] = answer.view_of()
+        let whole = parse_objects(all, texts.len())
+        let cut = parse_objects(all[0..t.pick(all.len() + 1)], texts.len())
+        // Damage may give another text, but never a trap.
+        let damaged = all.to_vec()
+        if damaged.len() > 0 { damaged[t.pick(damaged.len())] = t.draw<u8>() }
+        let _ = parse_objects(damaged.view_of(), texts.len() + t.pick(2))
+        t.show("texts", texts)
+        whole == .Some(texts) && (cut is .None || cut == whole)
+    }
+}

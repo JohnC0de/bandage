@@ -1,0 +1,87 @@
+namespace bandage.live
+
+/// What a fresh run says of these files, or why there is none.
+priv fn told_afresh(files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let groups = bandage.check.EVERYTHING.to_vec()
+    let source = bandage.source.of(files)
+    try {
+        provide { bandage.source.Held(files.clone()) } {
+            let config = bandage.config.parse(source.config ?? "")?
+            bandage.world.told(bandage.check.run(bandage.project.build(source, config, groups)?))
+        }
+    } catch {
+        bandage.project.Bad { message } => message
+        bandage.config.Bad { message } => message
+    }
+}
+
+/// The same of a project that follows its files.
+priv fn told_live(mut l: Live, files: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let source = bandage.source.of(files)
+    try {
+        provide { bandage.source.Held(files.clone()) } {
+            let _ = l.follow(source, bandage.config.parse(source.config ?? "")?)?
+            bandage.world.told(l.report())
+        }
+    } catch {
+        bandage.project.Bad { message } => message
+        bandage.config.Bad { message } => message
+    }
+}
+
+priv fn put(mut files: Vec<(str, str)>, path: str, text: str) {
+    drop_under(mut files, path)
+    files.push((path.clone(), text.clone()))
+}
+
+/// Removes a file, or a directory with all in it.
+priv fn drop_under(mut files: Vec<(str, str)>, path: str) {
+    files = [(p.clone(), text.clone()) for (p, text) in files if p != path && !p.starts_with("$path/")]
+}
+
+priv fn move_dir(mut files: Vec<(str, str)>, from: str, to: str) {
+    drop_under(mut files, to)
+    files = [(if p.starts_with("$from/") { "$to${p[from.len()..p.len()]}" } else { p.clone() }, text.clone()) for (p, text) in files]
+}
+
+/// Changes the files as a person or git would, and notes what a watcher says of it: the file, a directory above it,
+/// or that it lost track.
+priv fn edit(mut t: std.Tape, mut files: Vec<(str, str)>, mut named: Set<str>) {
+    let path = bandage.world.PATHS[t.pick(10)]
+    match t.pick(8) {
+        0 => { named.insert(path.clone()); drop_under(mut files, path) }
+        1 => { named.insert("lib"); drop_under(mut files, "lib") }
+        2 => { named.insert("lib"); named.insert("moved"); move_dir(mut files, "lib", "moved") }
+        3 => { named.insert("lib"); named.insert("moved"); move_dir(mut files, "moved", "lib") }
+        4 => put(mut files, bandage.source.CONFIG, bandage.world.draw_config(mut t))
+        5 => put(mut files, bandage.source.CONFIG, "nope = 1\n")
+        _ => {
+            named.insert(match t.pick(4) { 0 => "", 1 => if path.starts_with("lib/") { "lib" } else { path.clone() }, _ => path.clone() })
+            put(mut files, path, bandage.world.draw_text(mut t, path))
+        }
+    }
+}
+
+test "a project that follows its files says what a fresh run does" {
+    bandage.world.hold(verify.check(.{ name: "live", trials: 1500, shrink_replays: 2000 }) { mut t =>
+        let files = bandage.world.draw_files(mut t)
+        let ok = true
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let opened: Option<Live> = try { provide { bandage.source.Held(files.clone()) } { .Some(Live.open(bandage.source.of(files), bandage.config.Config.new(), bandage.check.EVERYTHING.to_vec())?) } } catch {
+                bandage.project.Bad { .. } => .None
+            }
+            if move opened is .Some(l) {
+                for _ in 0..1 + t.pick(6) {
+                    for _ in 0..1 + t.pick(3) { edit(mut t, mut files, mut l.named) }
+                    let want = told_afresh(files)
+                    let got = told_live(mut l, files)
+                    t.show("files", ["$path: $text" for (path, text) in files])
+                    t.show("got", got)
+                    t.show("want", want)
+                    if got != want { ok = false; break }
+                }
+            } else { t.reject() }
+        }
+        ok
+    })
+}

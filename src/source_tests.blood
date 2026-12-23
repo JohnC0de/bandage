@@ -1,0 +1,25 @@
+namespace bandage.source
+
+/// A source from inline texts, sorted as `load` would.
+pub fn of(files: Vec<(str, str)>) -> Source {
+    let paths: Vec<str> = []
+    let config: Option<str> = .None
+    for (path, text) in files {
+        if path == CONFIG { config = .Some(text.clone()); continue }
+        paths.push(path.clone())
+    }
+    paths.sort()
+    Source { paths, config }
+}
+
+/// Reads those texts.
+pub layer Held(move files: Vec<(str, str)>): Files {
+    fn read(path: str) -> Text {
+        for (name, text) in files { if name == path { return Text { text: text.clone(), fault: .None } } }
+        Text { text: "", fault: .Some("no such file") }
+    }
+}
+
+test "a path with a dotted part is one load would skip" {
+    assert is_skipped(".git/x.blood") && is_skipped("a/.cache/x.blood") && !is_skipped("a.b/x.blood")
+}
